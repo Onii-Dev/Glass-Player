@@ -1,0 +1,51 @@
+name: Build and release
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency: release
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq nsis
+      - uses: actions/setup-dotnet@v4
+        with: { dotnet-version: 8.0.x }
+      - run: ./desktop/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: setup
+          path: |
+            GlassPlayer-Setup.exe
+            latest.txt
+  windows-test:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: setup }
+      - run: ./desktop/test-windows.ps1
+        shell: pwsh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: screenshot, path: screenshot.png }
+  release:
+    needs: windows-test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: setup }
+      - name: Publish, unless this version is already out
+        run: |
+          v="v$(cut -d' ' -f1 latest.txt)"
+          if gh release view "$v" >/dev/null 2>&1; then echo "$v is already published"; exit 0; fi
+          gh release create "$v" GlassPlayer-Setup.exe latest.txt --target "$GITHUB_SHA" --title "Glass Player ${v#v}" --generate-notes

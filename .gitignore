@@ -1,0 +1,6 @@
+bin/
+obj/
+out/
+*.exe
+*.zip
+latest.txt
