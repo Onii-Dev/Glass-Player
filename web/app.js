@@ -40,6 +40,7 @@ const ICONS = {
   volume: 'M4 9h4l5-5v16l-5-5H4zm12-1.500a5 5 0 0 1 0 9z',
   expand: 'M4 4h7v2H6v5H4zm9 14h5v-5h2v7h-7z', mini: 'M3 4h18v7h-2V6H5v12h5v2H3zm9 9h9v7h-9z', full: 'M3 4h18v16H3zm2 2v12h14V6z', close: 'M6 4.600L12 10.600l6-6L19.400 6l-6 6 6 6-1.400 1.400-6-6-6 6L4.600 18l6-6-6-6z',
   list: 'M3 5h13v2H3zm0 5h13v2H3zm0 5h8v2H3zm13-1h2v3h3v2h-3v3h-2v-3h-3v-2h3z', edit: 'M4 16.500V20h3.500L18 9.500 14.500 6zM16 4.500L19.500 8l1.200-1.200a1.200 1.200 0 0 0 0-1.700l-1.800-1.800a1.200 1.200 0 0 0-1.700 0z', bin: 'M9 3h6l1 2h4v2H4V5h4zM6 9h12l-1 12H7z',
+  share: 'M14 4l7 6-7 6v-4c-5 0-8 1.500-11 6 .5-6 4-10 11-10.500z',
   plus: 'M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z', out: 'M4 4h8v2H6v12h6v2H4zm11 4l5 4-5 4v-3H9v-2h6z',
 };
 function icon(name) {
@@ -280,7 +281,7 @@ function rows(tracks, context, all = tracks) {
       h('button', { class: 'play', 'aria-label': 'Play ' + t.name, onclick: start }, art(t, 64), icon('play')),
       h('div', { class: 'cut' }, h('div', { class: 'title cut' }, t.name), h('div', { class: 'muted cut' }, artists(t))),
       h('div', { class: 'album muted cut' }, t.album?.id ? h('a', { href: '#/album/' + t.album.id }, t.album.name) : ''),
-      h('div', { class: 'acts' }, button('plus', 'Add to queue', () => act.queue(t), 'add'), canAdd(t) && button('list', 'Add to playlist', () => addToPlaylist(t), 'add')),
+      h('div', { class: 'acts' }, button('plus', 'Add to queue', () => act.queue(t), 'add'), canAdd(t) && [button('list', 'Add to playlist', () => addToPlaylist(t), 'add'), button('share', 'Share', () => share(t), 'add share')]),
       h('div', { class: 'time' }, time(t.duration_ms)));
   });
 }
@@ -302,7 +303,7 @@ function pagedRows(page, context) {
 }
 function header(x, sub, uri) {
   return h('div', { class: 'head' }, art(x, 300), h('div', {}, h('h1', {}, x.name), h('p', { class: 'muted' }, sub),
-    uri && h('button', { class: 'pill', onclick: attempt(() => play({ context_uri: uri })) }, icon('play'), 'Play')));
+    uri && h('button', { class: 'pill', onclick: attempt(() => play({ context_uri: uri })) }, icon('play'), 'Play'), uri && h('span', { class: 'tools' }, button('share', 'Share', () => share({ ...x, uri })))));
 }
 
 /* ---------- editing playlists ---------- */
@@ -313,11 +314,11 @@ const canAdd = t => !!t?.uri && !t.uri.startsWith('spotify:local');
 const count = n => n === 1 ? '1 song' : `${n} songs`;
 
 /* A small window with a title, some content and buttons. Resolves to true, or false if cancelled. */
-function dialog(title, body, ok, danger) {
+function dialog(title, body, ok, danger, cancel = 'Cancel') {
   return new Promise(done => {
     const d = h('dialog', { class: 'glass', 'aria-label': title, onclose: () => { d.remove(); done(d.returnValue === 'ok'); }, onclick: e => { if (e.target === d) d.close(); } },
       h('form', { method: 'dialog' }, h('h2', {}, title), body, h('div', { class: 'buttons' },
-        h('button', { class: 'pill quiet', type: 'button', onclick: () => d.close() }, 'Cancel'), ok && h('button', { class: 'pill' + (danger ? ' danger' : ''), value: 'ok' }, ok))));
+        h('button', { class: 'pill quiet', type: 'button', onclick: () => d.close() }, cancel), ok && h('button', { class: 'pill' + (danger ? ' danger' : ''), value: 'ok' }, ok))));
     document.body.append(d); d.showModal(); d.querySelector('input')?.select();
   });
 }
@@ -449,6 +450,60 @@ function editablePlaylist(p, page) {
   return [top, total ? null : h('p', { class: 'note' }, 'This playlist is empty. Find a song and use its “Add to playlist” button.'), box, more];
 }
 
+/* ---------- sharing ---------- */
+const KINDS = { track: 'song', album: 'album', artist: 'artist', playlist: 'playlist', episode: 'episode' };
+const linkTo = uri => { const [, kind, id] = uri.split(':'); return `https://open.spotify.com/${kind}/${id}`; };
+/* Understands links like open.spotify.com/intl-de/track/ID?si=… and spotify:track:ID */
+function readLink(text) {
+  const m = /(?:open\.spotify\.com\/(?:intl-[\w-]+\/)?(?:embed\/)?|^\s*spotify:)([a-z]+)[/:]([A-Za-z0-9]{22})(?![A-Za-z0-9])/.exec(text);
+  return m && { kind: m[1], id: m[2] };
+}
+const loadImage = url => new Promise(done => {
+  if (!url) return done(null);
+  const i = new Image(); i.crossOrigin = 'anonymous'; i.onload = () => done(i); i.onerror = () => done(null); i.src = url;
+});
+/* Draws a picture of the song in the player's current look. */
+async function drawCard(canvas, item, line2) {
+  const cover = await loadImage(pic(item, 640)), css = getComputedStyle(document.documentElement), v = k => css.getPropertyValue(k).trim();
+  const W = canvas.width = 1000, H = canvas.height = 400, c = canvas.getContext('2d'), font = v('--font');
+  const [hue, sat] = cover ? accentFrom(cover) : [193, 47], light = v('--on-ink') === '#f3f7f8';
+  c.beginPath(); c.roundRect(0, 0, W, H, 44); c.clip();
+  c.fillStyle = `hsl(${hue} ${Math.round(sat * .6)}% ${light ? 80 : 26}%)`; c.fillRect(0, 0, W, H);
+  if (cover) { c.filter = `blur(46px) saturate(1.35) brightness(${light ? 1.1 : .72})`; c.drawImage(cover, -100, -400, W + 200, W + 200); c.filter = 'none'; }
+  c.fillStyle = `rgba(${v('--tint')}, ${light ? .55 : .4})`; c.beginPath(); c.roundRect(24, 24, W - 48, H - 48, 30); c.fill();
+  c.strokeStyle = `rgba(${v('--ink')}, .2)`; c.lineWidth = 2; c.stroke();
+  c.save(); c.beginPath(); c.roundRect(56, 56, 288, 288, 22); c.clip();
+  if (cover) c.drawImage(cover, 56, 56, 288, 288); else { c.fillStyle = `rgba(${v('--ink')}, .12)`; c.fillRect(56, 56, 288, 288); }
+  c.restore();
+  const fit = (text, max) => { if (c.measureText(text).width <= max) return text; let t = [...text]; while (t.length && c.measureText(t.join('') + '…').width > max) t.pop(); return t.join('').trimEnd() + '…'; };
+  const x = 384, max = W - x - 56, words = item.name.split(/\s+/);
+  c.font = `650 50px ${font}`; c.fillStyle = v('--text');
+  let first = ''; while (words.length && c.measureText((first + ' ' + words[0]).trim()).width <= max) first = (first + ' ' + words.shift()).trim();
+  const lines = first ? [first, words.join(' ')].filter(Boolean).map(l => fit(l, max)) : [fit(item.name, max)];
+  let y = lines.length > 1 ? 142 : 176; for (const l of lines) { c.fillText(l, x, y); y += 60; }
+  c.font = `400 32px ${font}`; c.fillStyle = v('--muted'); c.fillText(fit(line2, max), x, y);
+  c.font = `600 24px ${font}`; c.fillStyle = `hsl(${hue} ${sat}% ${light ? 28 : 78}%)`; c.fillText('Listen on Spotify', x, 334);
+}
+const share = attempt(async item => {
+  if (!canAdd(item)) throw new Error('Pick a song first.');
+  const kind = item.uri.split(':')[1], link = linkTo(item.uri);
+  const by = item.artists?.map(a => a.name).join(', ') || item.show?.name || item.owner?.display_name || (KINDS[kind] || '').replace(/^./, l => l.toUpperCase());
+  const canvas = h('canvas', { class: 'sharecard', role: 'img', 'aria-label': `Picture of ${item.name}, ${by}` });
+  const copy = (what, write) => async () => {
+    try { await write(); $('dialog')?.close(); toast(what + ' copied. Paste it anywhere with Ctrl+V.'); }
+    catch { $('dialog')?.close(); toast(`The ${what.toLowerCase()} couldn’t be copied. Try again.`); }
+  };
+  const picture = h('button', { type: 'button', class: 'pill quiet', disabled: true, onclick: copy('Picture', async () => {
+    const png = await new Promise(r => canvas.toBlob(r, 'image/png')); await navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]);
+  }) }, 'Copy picture');
+  drawCard(canvas, item, by).then(() => picture.disabled = false, () => canvas.remove());
+  await whoAmI().catch(() => {});
+  await dialog(`Share this ${KINDS[kind] || 'link'}`, [canvas, h('div', { class: 'looks' },
+    h('button', { type: 'button', class: 'pill', autofocus: true, onclick: copy('Link', () => navigator.clipboard.writeText(link)) }, 'Copy link'), picture,
+    kind === 'playlist' && me && item.owner?.id === me.id && h('button', { type: 'button', class: 'pill quiet', onclick: () => window.open(link, '_blank', 'noopener') }, 'Invite friends')),
+    kind === 'playlist' && me && item.owner?.id === me.id && h('p', { class: 'note' }, 'Invite friends opens the playlist in Spotify. Use its ⋯ menu there to add people who can edit it with you.')], null, false, 'Close');
+});
+
 /* ---------- pages ---------- */
 const pages = {
   async home() {
@@ -462,7 +517,16 @@ const pages = {
   async search(q = '') {
     const box = h('div'); let timer, run = 0;
     const go = async v => {
-      const mine = ++run; history.replaceState(null, '', '#/search/' + encodeURIComponent(v));
+      const mine = ++run, link = readLink(v);
+      if (link && ['album', 'artist', 'playlist'].includes(link.kind)) { location.hash = `#/${link.kind}/${link.id}`; return; }
+      if (link || /spotify\.link\//.test(v)) {
+        let out;
+        if (link?.kind === 'track') out = await api('/tracks/' + link.id).then(t => section('From your link', rows([t])), e => [h('p', { class: 'note' }, 'That song didn’t load: ' + e.message)]);
+        else out = [h('p', { class: 'note' }, link ? 'This player can open links to songs, albums, artists and playlists.' : 'Short spotify.link addresses can’t be opened here. Open it in your browser, then copy the full address.')];
+        if (mine === run) box.replaceChildren(...out.flat());
+        return;
+      }
+      history.replaceState(null, '', '#/search/' + encodeURIComponent(v));
       if (!v.trim()) return box.replaceChildren();
       try {
         const r = await api('/search?' + new URLSearchParams({ q: v, type: 'track,artist,album,playlist', limit: 10 }));
@@ -474,7 +538,7 @@ const pages = {
         box.replaceChildren(...(out.length ? out.flat() : [h('p', { class: 'note' }, `Nothing found for “${v}”.`)]));
       } catch (e) { if (mine === run) box.replaceChildren(h('p', { class: 'note' }, e.message)); }
     };
-    const input = h('input', { class: 'field', type: 'search', placeholder: 'Songs, artists, albums or playlists', 'aria-label': 'Search', value: q,
+    const input = h('input', { class: 'field', type: 'search', placeholder: 'Search, or paste a Spotify link', 'aria-label': 'Search', value: q,
       oninput: e => { clearTimeout(timer); timer = setTimeout(() => location.hash.startsWith('#/search') && go(e.target.value), 350); } });
     if (q) go(q);
     setTimeout(() => input.focus());
@@ -746,7 +810,7 @@ function buildBar() {
   return h('footer', { class: 'bar glass' }, b.track,
     h('div', { class: 'mid' }, h('div', { class: 'ctl' }, b.shuffle, button('prev', 'Previous', act.prev), b.play, button('next', 'Next', act.next), b.repeat),
       h('div', { class: 'seek' }, b.pos, b.seek, b.dur)),
-    h('div', { class: 'right' }, button('list', 'Add to playlist', () => addToPlaylist(now.track)), b.like, b.queue, button('device', 'Choose a device', devices), button('expand', 'Full screen view', toggleFull), desktop && b.mini, icon('volume'), b.vol));
+    h('div', { class: 'right' }, button('share', 'Share', () => share(now.track)), button('list', 'Add to playlist', () => addToPlaylist(now.track)), b.like, b.queue, button('device', 'Choose a device', devices), button('expand', 'Full screen view', toggleFull), desktop && b.mini, icon('volume'), b.vol));
 }
 let shown;
 function drawBar() {
@@ -838,8 +902,8 @@ addEventListener('keydown', e => {
   if (!bar || e.ctrlKey || e.altKey || e.metaKey) return;
   if (e.key === 'Escape') { if (mini) setMini(false); else if ($('.menu')) $('.menu').remove(); else if ($('.full')) toggleFull(); else if ($('.queue')) toggleQueue(); return; }
   if (e.target.closest('input, select, button, a')) return;
-  const keys = { ' ': act.toggle, ArrowRight: () => now.track && act.seek(Math.min(now.dur, position() + 10000)), ArrowLeft: () => now.track && act.seek(Math.max(0, position() - 10000)), n: act.next, p: act.prev, l: act.like, f: toggleFull, q: toggleQueue, '/': () => location.hash = '#/search', m: () => desktop && setMini(!mini) };
-  if (mini && ['f', 'q', '/'].includes(e.key)) return;
+  const keys = { ' ': act.toggle, ArrowRight: () => now.track && act.seek(Math.min(now.dur, position() + 10000)), ArrowLeft: () => now.track && act.seek(Math.max(0, position() - 10000)), n: act.next, p: act.prev, l: act.like, f: toggleFull, q: toggleQueue, s: () => share(now.track), '/': () => location.hash = '#/search', m: () => desktop && setMini(!mini) };
+  if (mini && ['f', 'q', 's', '/'].includes(e.key)) return;
   if (keys[e.key]) { e.preventDefault(); keys[e.key](); }
 });
 applyLook(); syncDesktop();

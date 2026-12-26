@@ -9,7 +9,7 @@ Spotify's developer dashboard, with the redirect URI `http://127.0.0.1:8888/call
 Your sign-in and settings stay on your PC.
 
 Shortcuts: Space play/pause, Left/Right skip 10 seconds, N next, P previous, L like, Q queue,
-M mini player, F full screen view, / search.
+M mini player, F full screen view, S share, / search.
 
 These also work from any other app, and can be changed in Options: Ctrl+Alt with Space (play/pause),
 Left/Right (previous/next), Up/Down (volume), L (like) and M (mini player).

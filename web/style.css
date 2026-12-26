@@ -237,3 +237,9 @@ dialog .buttons { display: flex; justify-content: flex-end; gap: 10px; margin-to
 #toast button { margin-left: 14px; text-decoration: underline; font-weight: 700; }
 [hidden] { display: none !important; }
 .head .pill { vertical-align: middle; }
+
+/* Sharing */
+.sharecard { display: block; width: 100%; aspect-ratio: 5 / 2; border-radius: 16px; margin-bottom: 18px; }
+dialog:has(.sharecard) { width: min(560px, calc(100% - 32px)); }
+dialog .looks + .note { margin-top: 14px; }
+@container (max-width: 460px) { .acts .share { display: none; } }
