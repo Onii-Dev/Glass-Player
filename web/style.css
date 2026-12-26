@@ -243,3 +243,4 @@ dialog .buttons { display: flex; justify-content: flex-end; gap: 10px; margin-to
 dialog:has(.sharecard) { width: min(560px, calc(100% - 32px)); }
 dialog .looks + .note { margin-top: 14px; }
 @container (max-width: 460px) { .acts .share { display: none; } }
+.head .pill + .pill { margin-left: 8px; }

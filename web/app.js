@@ -193,6 +193,20 @@ async function play(body) {
   }
   setTimeout(() => poll(), 700);
 }
+/* Plays a whole playlist or album in order or shuffled, whatever the shuffle setting was before. */
+async function playAll(uri, shuffle, total) {
+  if (total === 0) throw new Error('There are no songs here yet.');
+  // Without a random start, Spotify would open a shuffled playlist with its first song every time.
+  const start = shuffle && total ? Math.floor(Math.random() * total) : 0;
+  await play({ context_uri: uri, offset: { position: start } });
+  const set = () => command('shuffle?state=' + shuffle);
+  try { await set(); }
+  catch (e) {                                       // the player can need a moment to wake up after its first play
+    if (e.status !== 404 && !(e.status >= 500)) throw e;
+    await new Promise(r => setTimeout(r, 900)); await set();
+  }
+  setNow({ shuffle, pos: position() }); refreshQueue(600);
+}
 const command = (path, method = 'PUT') => {
   if (!target()) throw new Error('Nothing is playing yet.');
   return api(`/me/player/${path}${path.includes('?') ? '&' : '?'}device_id=${target()}`, { method });
@@ -301,9 +315,11 @@ function pagedRows(page, context) {
   more.hidden = !page.next;
   return [box, more];
 }
-function header(x, sub, uri) {
+function header(x, sub, uri, total) {          // total: a function giving the number of songs, for things that can be shuffled
+  const go = shuffle => attempt(() => total ? playAll(uri, shuffle, total()) : play({ context_uri: uri }));
   return h('div', { class: 'head' }, art(x, 300), h('div', {}, h('h1', {}, x.name), h('p', { class: 'muted' }, sub),
-    uri && h('button', { class: 'pill', onclick: attempt(() => play({ context_uri: uri })) }, icon('play'), 'Play'), uri && h('span', { class: 'tools' }, button('share', 'Share', () => share({ ...x, uri })))));
+    uri && h('button', { class: 'pill', onclick: go(false) }, icon('play'), 'Play'),
+    uri && total && h('button', { class: 'pill quiet', onclick: go(true) }, icon('shuffle'), 'Shuffle'), uri && h('span', { class: 'tools' }, button('share', 'Share', () => share({ ...x, uri })))));
 }
 
 /* ---------- editing playlists ---------- */
@@ -433,7 +449,7 @@ function editablePlaylist(p, page) {
   }) }, 'Show more');
   more.hidden = !page.next;
 
-  const top = header(p, info, p.uri), tools = h('span', { class: 'tools' },
+  const top = header(p, info, p.uri, () => total), tools = h('span', { class: 'tools' },
     owner && button('edit', 'Rename playlist', change(async () => {
       const name = await askName('Rename playlist', 'Save', p.name); if (!name || name === p.name) return;
       await api('/playlists/' + p.id, { method: 'PUT', body: { name } });
@@ -446,7 +462,7 @@ function editablePlaylist(p, page) {
       playlists = playlists.filter(x => x.id !== p.id); drawPlaylists(); toast(`Deleted “${p.name}”`);
       if (box.isConnected) location.hash = '#/home';
     })));
-  top.querySelector('.pill').after(tools);
+  top.querySelector('.tools').before(tools);
   return [top, total ? null : h('p', { class: 'note' }, 'This playlist is empty. Find a song and use its “Add to playlist” button.'), box, more];
 }
 
@@ -555,13 +571,13 @@ const pages = {
     const n = page?.total;
     await whoAmI().catch(() => {});
     if (page && canEdit(p)) return editablePlaylist(p, page);
-    return [header(p, [p.owner?.display_name, n != null && `${n} songs`].filter(Boolean).join(' · '), p.uri),
+    return [header(p, [p.owner?.display_name, n != null && `${n} songs`].filter(Boolean).join(' · '), p.uri, () => n ?? p.items?.total ?? p.tracks?.total),
       page ? pagedRows(page, p.uri) : h('p', { class: 'note' }, 'Spotify only lets personal apps list the songs in playlists you own or collaborate on. You can still press Play.')];
   },
   async album(id) {
     const a = await api('/albums/' + id);
     const withArt = pg => ({ ...pg, items: pg.items.map(t => ({ ...t, images: a.images })) });
-    return [header(a, `${a.artists.map(x => x.name).join(', ')} · ${(a.release_date || '').slice(0, 4)}`, a.uri), pagedRows(withArt(a.tracks), a.uri)];
+    return [header(a, `${a.artists.map(x => x.name).join(', ')} · ${(a.release_date || '').slice(0, 4)}`, a.uri, () => a.total_tracks ?? a.tracks.total), pagedRows(withArt(a.tracks), a.uri)];
   },
   async artist(id) {
     const [a, albums] = await Promise.all([api('/artists/' + id), api(`/artists/${id}/albums?include_groups=album,single&limit=10`).catch(() => ({ items: [] }))]);
