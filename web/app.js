@@ -32,6 +32,7 @@ const ICONS = {
   heart: 'M12 21l-1.5-1.3C5.4 15 2 12 2 8.3A5.2 5.2 0 0 1 7.300 3c1.800 0 3.600.9 4.700 2.200A6.300 6.300 0 0 1 16.700 3 5.200 5.200 0 0 1 22 8.300c0 3.700-3.400 6.700-8.500 11.400z',
   queue: 'M3 5h18v2H3zm0 6h18v2H3zm0 6h11v2H3z',
   options: 'M4 6h9v2H4zm13 0h3v2h-3zM14 4h2v6h-2zM4 16h3v2H4zm7 0h9v2h-9zM8 14h2v6H8zM4 11h16v2H4z',
+  stats: 'M4 12h4v8H4zm6-8h4v16h-4zm6 5h4v11h-4z',
   play: 'M7 4l13 8-13 8z', pause: 'M6 4h4v16H6zm8 0h4v16h-4z',
   next: 'M5 5l10 7-10 7zm11 0h3v14h-3z', prev: 'M19 5v14L9 12zM5 5h3v14H5z',
   shuffle: 'M16 4l5 4-5 4V9h-1.500L7 18H3v-2h3l7.500-9H16zM3 6h4l2.400 3-1.300 1.500L6 8H3zm13 6l5 4-5 4v-3h-2.500l-2.400-2.900 1.300-1.600L14.500 15H16z',
@@ -102,7 +103,7 @@ async function accessToken(force) {
   return store.get('token').access;
 }
 function logout(msg) {
-  store.del('token'); clearInterval(pollTimer); clearInterval(tickTimer);
+  store.del('token'); store.del('last'); Object.assign(now, { track: null, playing: false, pos: 0, dur: 0, device: null, resume: null }); clearInterval(pollTimer); clearInterval(tickTimer);
   sdk?.disconnect(); sdk = null; localId = null; showSetup(msg);
 }
 
@@ -127,7 +128,8 @@ async function api(path, { method = 'GET', body, retried } = {}) {
 
 /* ---------- playback ---------- */
 let sdk, localId, pollTimer, tickTimer;
-const now = { track: null, playing: false, pos: 0, at: 0, dur: 0, shuffle: false, repeat: 'off', device: null, volume: 60, liked: null };
+const now = { track: null, playing: false, pos: 0, at: 0, dur: 0, shuffle: false, repeat: 'off', device: null, volume: 60, liked: null,
+  context: null, upcoming: [], resume: null };   // resume: what was playing when the app was last closed, until something plays
 const isLocal = () => localId && now.device === localId;
 const position = () => Math.min(now.dur, now.pos + (now.playing ? Date.now() - now.at : 0));
 
@@ -145,6 +147,7 @@ function startSdk() {
       setNow({
         track: s.track_window.current_track, playing: !s.paused, pos: s.position, dur: s.duration,
         shuffle: s.shuffle, repeat: ['off', 'context', 'track'][s.repeat_mode], device: localId,
+        context: s.context?.uri || null, upcoming: (s.track_window.next_tracks || []).map(t => t.uri), resume: null,
       });
     });
     p.addListener('account_error', () => toast('Playing music here needs Spotify Premium.'));
@@ -160,10 +163,11 @@ async function poll(force) {
   if (!force && (document.hidden || (isLocal() && now.playing))) return;
   try {
     const s = await api('/me/player');
-    if (!s?.item) return;
+    if (!s?.item || (now.resume && !s.is_playing)) return;   // something paused elsewhere doesn't replace your last song
     setNow({
       track: s.item, playing: s.is_playing, pos: s.progress_ms, dur: s.item.duration_ms, shuffle: s.shuffle_state,
       repeat: s.repeat_state, device: s.device?.id, volume: s.device?.volume_percent ?? now.volume,
+      context: s.context?.uri || null, upcoming: [], resume: null,
     });
   } catch { /* the next poll tries again */ }
 }
@@ -171,8 +175,37 @@ function setNow(patch) {
   const before = now.track?.uri;
   Object.assign(now, patch, { at: Date.now() });
   if (now.track?.uri !== before) { now.liked = null; checkLiked(); paintArt(); markRows(); refreshQueue(600); }
-  drawBar();
+  drawBar(); remember();
 }
+
+/* Keeps the current song, position and list, so reopening the app can carry on from there. */
+let playedList = [], rememberedAt = 0;
+function remember() {
+  const t = now.track; rememberedAt = Date.now();
+  if (!canAdd(t) || !store.get('token')) return;
+  const pick = ({ id, uri, name }) => ({ id, uri, name }), known = [t.uri, t.linked_from?.uri].find(u => playedList.includes(u));
+  const from = now.resume || { context: now.context, uri: known || t.uri, uris: known ? playedList : [t.uri, ...now.upcoming] };
+  try {
+    store.set('last', { ...from, pos: position(), dur: now.dur, shuffle: now.shuffle, repeat: now.repeat, track: { ...pick(t), duration_ms: now.dur, artists: (t.artists || []).map(pick),
+      ...(t.album && { album: { ...pick(t.album), images: t.album.images } }), ...(t.show && { show: { name: t.show.name } }), ...(t.images && { images: t.images }) } });
+  } catch { /* storage is full: the song just won't be remembered */ }
+}
+function restoreLast() {
+  const l = store.get('last'); if (!l?.track?.uri || now.track) return;
+  const { context, uri, uris } = l;
+  setNow({ track: l.track, playing: false, pos: l.dur - l.pos < 3000 ? 0 : l.pos, dur: l.dur, shuffle: !!l.shuffle, repeat: l.repeat || 'off', resume: { context, uri, uris } });
+}
+async function resume() {
+  const r = now.resume, position_ms = Math.round(now.pos), { shuffle, repeat } = now;
+  const list = { uris: r.uris, offset: { uri: r.uri }, position_ms };
+  if (/^spotify:(playlist|album|show):/.test(r.context)) {
+    try { await play({ context_uri: r.context, offset: { uri: r.uri }, position_ms }); }
+    catch (e) { if (!(e.status >= 400 && e.status < 500)) throw e; await play(list); }   // the song or playlist is gone: play what we have
+  } else await play(list);
+  setNow({ playing: true, pos: position_ms });
+  try { await setMode('shuffle?state=' + shuffle); await setMode('repeat?state=' + repeat); setNow({ shuffle, repeat, pos: position() }); } catch { /* playing matters more */ }
+}
+addEventListener('pagehide', () => remember());
 async function checkLiked() {
   const uri = now.track?.uri; if (!uri) return;
   try {
@@ -185,12 +218,14 @@ async function play(body) {
   sdk?.activateElement?.();
   if (!target()) throw new Error('The player is still connecting. Try again in a moment.');
   const send = id => api('/me/player/play?device_id=' + id, { method: 'PUT', body });
+  if (body) playedList = body.uris || [];
   try { await send(target()); }
   catch (e) {
     if (e.status !== 404 || !localId) throw e;      // that device went away: play here
     now.device = null;
     await new Promise(r => setTimeout(r, 800)); await send(localId);
   }
+  now.resume = null;
   setTimeout(() => poll(), 700);
 }
 /* Plays a whole playlist or album in order or shuffled, whatever the shuffle setting was before. */
@@ -214,13 +249,15 @@ async function playLiked(shuffle, total) {
 }
 async function playAs(body, shuffle) {
   await play(body);
-  const set = () => command('shuffle?state=' + shuffle);
-  try { await set(); }
+  await setMode('shuffle?state=' + shuffle);
+  setNow({ shuffle, pos: position() }); refreshQueue(600);
+}
+async function setMode(path) {
+  try { await command(path); }
   catch (e) {                                       // the player can need a moment to wake up after its first play
     if (e.status !== 404 && !(e.status >= 500)) throw e;
-    await new Promise(r => setTimeout(r, 900)); await set();
+    await new Promise(r => setTimeout(r, 900)); await command(path);
   }
-  setNow({ shuffle, pos: position() }); refreshQueue(600);
 }
 const command = (path, method = 'PUT') => {
   if (!target()) throw new Error('Nothing is playing yet.');
@@ -229,20 +266,22 @@ const command = (path, method = 'PUT') => {
 const act = {
   toggle: attempt(async () => {
     if (!now.track) throw new Error('Pick a song to start playing.');
+    if (now.resume) return resume();
     if (isLocal()) { sdk.activateElement?.(); return sdk.togglePlay(); }
     if (now.playing) { await command('pause'); setNow({ playing: false, pos: position() }); }
     else { const pos = position(); await play(); setNow({ playing: true, pos }); }
   }),
-  next: attempt(async () => { if (isLocal()) return sdk.nextTrack(); await command('next', 'POST'); setTimeout(poll, 500); }),
+  next: attempt(async () => { if (now.resume) await resume(); if (isLocal()) return sdk.nextTrack(); await command('next', 'POST'); setTimeout(poll, 500); }),
   prev: attempt(async () => {
+    if (now.resume) { now.pos = 0; return resume(); }
     if (position() > 4000) return act.seek(0);
     if (isLocal()) return sdk.previousTrack(); await command('previous', 'POST'); setTimeout(poll, 500);
   }),
-  seek: attempt(async ms => { ms = Math.round(ms); if (isLocal()) await sdk.seek(ms); else await command('seek?position_ms=' + ms); setNow({ pos: ms }); }),
-  shuffle: attempt(async () => { const v = !now.shuffle; await command('shuffle?state=' + v); setNow({ shuffle: v, pos: position() }); refreshQueue(600); }),
+  seek: attempt(async ms => { ms = Math.round(ms); if (now.resume) return setNow({ pos: ms }); if (isLocal()) await sdk.seek(ms); else await command('seek?position_ms=' + ms); setNow({ pos: ms }); }),
+  shuffle: attempt(async () => { const v = !now.shuffle; if (!now.resume) await command('shuffle?state=' + v); setNow({ shuffle: v, pos: position() }); refreshQueue(600); }),
   repeat: attempt(async () => {
     const v = { off: 'context', context: 'track', track: 'off' }[now.repeat];
-    await command('repeat?state=' + v); setNow({ repeat: v, pos: position() });
+    if (!now.resume) await command('repeat?state=' + v); setNow({ repeat: v, pos: position() });
   }),
   volume: attempt(async v => {
     now.volume = v; store.set('volume', v);
@@ -353,8 +392,8 @@ function dialog(title, body, ok, danger, cancel = 'Cancel') {
     document.body.append(d); d.showModal(); d.querySelector('input')?.select();
   });
 }
-async function askName(title, ok, value = '') {
-  const input = h('input', { class: 'field', value, maxlength: 100, required: true, pattern: '.*\\S.*', placeholder: 'Playlist name', 'aria-label': 'Playlist name', autocomplete: 'off' });
+async function askName(title, ok, value = '', hint = 'Playlist name') {
+  const input = h('input', { class: 'field', value, maxlength: 100, required: true, pattern: '.*\\S.*', placeholder: hint, 'aria-label': title, autocomplete: 'off' });
   return await dialog(title, input, ok) ? input.value.trim() : null;
 }
 /* People who signed in before playlist editing existed have to approve it once. */
@@ -601,8 +640,29 @@ const pages = {
     return [header(a, 'Artist', a.uri), section('Releases', grid(albums.items.map(x => card(x, 'album', (x.release_date || '').slice(0, 4)))))];
   },
   options: () => optionsPage(),
+  async stats() {
+    const RANGES = { short_term: 'Last month', medium_term: 'Last 6 months', long_term: 'Last year' };
+    const box = h('div'), tabs = h('div', { class: 'seg', role: 'group', 'aria-label': 'Time period' }); let run = 0;
+    const show = async range => {
+      const mine = ++run; statsRange = range;
+      tabs.replaceChildren(...Object.entries(RANGES).map(([k, name]) => h('button', { 'aria-pressed': String(k === range), onclick: () => show(k) }, name)));
+      box.replaceChildren(h('p', { class: 'note' }, 'Loading…'));
+      let out;
+      try {
+        const [a, t] = await Promise.all(['artists?limit=20', 'tracks?limit=50'].map(p => api(`/me/top/${p}&time_range=${range}`)));
+        const songs = unwrap(t.items), uris = songs.map(x => x.uri), start = shuffle => attempt(() => playAs({ uris, offset: { position: shuffle ? Math.floor(Math.random() * uris.length) : 0 } }, shuffle));
+        out = !songs.length && !a.items.length ? [h('p', { class: 'note' }, 'Spotify doesn’t have enough listening from this period yet.')] : [
+          a.items.length && [h('h2', {}, 'Top artists'), h('div', { class: 'grid ranked' }, a.items.map(x => card(x, 'artist', 'Artist')))],
+          songs.length && [h('h2', {}, 'Top songs'), h('div', { class: 'looks', style: 'margin-bottom:14px' }, h('button', { class: 'pill', onclick: start(false) }, icon('play'), 'Play'),
+            h('button', { class: 'pill quiet', onclick: start(true) }, icon('shuffle'), 'Shuffle')), h('div', { class: 'ranked' }, rows(songs))]];
+      } catch (e) { out = [h('p', { class: 'note' }, 'Your stats didn’t load: ' + e.message)]; }
+      if (mine === run) box.replaceChildren(...out.flat(4).filter(Boolean));
+    };
+    show(statsRange);
+    return [h('h1', {}, 'Your stats'), h('p', { class: 'note' }, 'Ranked by Spotify from what you play. It doesn’t share play counts or minutes.'), h('div', { class: 'range' }, tabs), box];
+  },
 };
-let visit = 0;
+let visit = 0, statsRange = 'short_term';
 function markNav() {
   const here = location.hash || '#/home';
   document.querySelectorAll('.nav[href]').forEach(n => {
@@ -745,7 +805,7 @@ const keyRows = () => Object.entries(ACTIONS).map(([a, name]) => h('div', { clas
   h('span', { class: 'taken muted' }, keys[a] && takenKeys.has(a) ? 'Used by another app' : '')));
 
 /* ---------- options ---------- */
-const DEFAULTS = { clear: 54, blur: 34, tint: '#10181d', accentMode: 'art', accent: '#a9d3e0', bg: 'art', bgColor: '#35525c', bgLight: 72, radius: 20, size: 100, font: 'segoe', updates: 'on', hotkeys: 'on', close: 'tray' };
+const DEFAULTS = { clear: 54, blur: 34, tint: '#10181d', accentMode: 'art', accent: '#a9d3e0', bg: 'art', bgColor: '#35525c', bgLight: 72, photo: 'photo', radius: 20, size: 100, font: 'segoe', updates: 'on', hotkeys: 'on', close: 'tray' };
 const PRESETS = {
   Frosted: {}, Clear: { clear: 82, blur: 14, bgLight: 60 },
   Smoke: { clear: 22, blur: 50, tint: '#0b0c0e', bgLight: 55 }, Light: { clear: 40, blur: 40, tint: '#f1f5f6', bgLight: 100 },
@@ -768,7 +828,7 @@ function applyLook() {
   set('--bg-light', look.bgLight / 100); set('--font', FONTS[look.font]?.[1] || FONTS.segoe[1]);
   const zoom = mini ? 1 : look.size / 100;             // the mini player has a fixed size
   root.style.zoom = zoom; set('--vh', 100 / zoom + 'vh');
-  const bg = $('#bg'), photo = look.bg === 'photo' && store.get('photo');
+  const bg = $('#bg'), photo = look.bg === 'photo' && store.get(look.photo);
   bg.className = look.bg; bg.style.backgroundColor = look.bg === 'color' ? look.bgColor : '';
   $('#bg .photo').style.backgroundImage = photo ? `url("${photo}")` : '';
   desktop?.postMessage('titlebar:' + look.tint);
@@ -784,8 +844,27 @@ async function pickPhoto(file) {
   try { img = await createImageBitmap(file); } catch { throw new Error('That file isn’t a picture this app can open.'); }
   const k = Math.min(1, 1920 / Math.max(img.width, img.height)), c = h('canvas', { width: Math.round(img.width * k), height: Math.round(img.height * k) });
   c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-  try { store.set('photo', c.toDataURL('image/jpeg', .82)); } catch { throw new Error('That picture is too big to save. Try a smaller one.'); }
-  change({ bg: 'photo' });
+  tidyPhotos();
+  const key = 'photo-' + Date.now();                 // its own name, so saved looks keep the picture they were saved with
+  try { store.set(key, c.toDataURL('image/jpeg', .82)); } catch { throw new Error('There’s no room for that picture. Delete a saved look that has one, or try a smaller picture.'); }
+  change({ bg: 'photo', photo: key });
+}
+/* Saved looks: everything about the appearance, but not updates, shortcuts or closing. */
+const LOOK_KEYS = ['clear', 'blur', 'tint', 'accentMode', 'accent', 'bg', 'bgColor', 'bgLight', 'photo', 'radius', 'size', 'font'];
+let looks = store.get('looks') || [];
+const appearance = l => Object.fromEntries(LOOK_KEYS.map(k => [k, l[k] ?? DEFAULTS[k]]));
+const sameLook = (a, b) => LOOK_KEYS.every(k => a[k] === b[k] || (k === 'photo' && a.bg !== 'photo') || (k === 'bgColor' && a.bg !== 'color') || (k === 'accent' && a.accentMode === 'art'));
+function tidyPhotos() {                              // pictures no look uses any more
+  const used = new Set([look, ...looks.map(l => l.look)].map(l => 'gp.' + l.photo));
+  Object.keys(localStorage).filter(k => k.startsWith('gp.photo') && !used.has(k)).forEach(k => localStorage.removeItem(k));
+}
+function setLooks(list) { store.set('looks', list); looks = list; }
+async function saveLook() {
+  const name = await askName('Save this look', 'Save', '', 'Name, such as Night'); if (!name) return false;
+  const at = looks.findIndex(l => l.name.toLowerCase() === name.toLowerCase()), entry = { name, look: appearance(look) };
+  if (at >= 0 && !await dialog(`Replace “${looks[at].name}”?`, h('p', { class: 'note' }, 'You already have a look with that name.'), 'Replace')) return false;
+  setLooks(at >= 0 ? looks.map((l, i) => i === at ? entry : l) : [...looks, entry]);
+  toast(`Saved “${name}”`); return true;
 }
 function optionsPage() {
   const redraw = () => $('.main').replaceChildren(...optionsPage().flat(4).filter(Boolean));
@@ -798,13 +877,17 @@ function optionsPage() {
   const color = (label, key) => field(label, h('input', { type: 'color', value: look[key], oninput: e => change({ [key]: e.target.value }) }), '');
   const choice = (label, key, options) => h('div', { class: 'opt', role: 'group', 'aria-label': label }, h('span', {}, label), h('div', { class: 'seg' },
     Object.entries(options).map(([v, name]) => h('button', { 'aria-pressed': String(look[key] === v), onclick: () => {
-      if (v === 'photo' && !store.get('photo')) return photo.click();
+      if (v === 'photo' && !store.get(look.photo)) return photo.click();
       change({ [key]: v }); redraw();
     } }, name))));
   const photo = h('input', { type: 'file', accept: 'image/*', hidden: true, onchange: attempt(async e => { if (e.target.files[0]) { await pickPhoto(e.target.files[0]); redraw(); } }) });
   return [h('h1', {}, 'Options'), h('p', { class: 'note' }, 'Changes show right away and are saved on this PC.'),
     h('h2', {}, 'Quick looks'), h('div', { class: 'looks' }, Object.entries(PRESETS).map(([name, p]) =>
       h('button', { class: 'pill quiet', onclick: () => { const { clear, blur, tint, bgLight } = { ...DEFAULTS, ...p }; change({ clear, blur, tint, bgLight }); redraw(); } }, name))),
+    h('h2', {}, 'My looks'), h('div', { class: 'looks' }, looks.map(l => h('span', { class: 'saved' + (sameLook(l.look, appearance(look)) ? ' on' : '') },
+      h('button', { 'aria-pressed': String(sameLook(l.look, appearance(look))), onclick: () => { change(l.look); redraw(); } }, h('i', { style: `background:linear-gradient(135deg, ${l.look.accentMode === 'custom' ? l.look.accent : '#a9d3e0'} 50%, ${l.look.tint} 50%)` }), l.name),
+      button('close', `Delete ${l.name}`, () => { const old = looks; setLooks(looks.filter(x => x !== l)); redraw(); toast(`Deleted “${l.name}”`, () => { setLooks(old); if (location.hash === '#/options') redraw(); }); }))),
+      h('button', { class: 'pill quiet', onclick: attempt(async () => { if (await saveLook()) redraw(); }) }, icon('plus'), 'Save this look')),
     h('h2', {}, 'Glass'), slider('Transparency', 'clear', 0, 100, '%'), slider('Blur', 'blur', 0, 80, 'px'), color('Panel color', 'tint'), slider('Rounded corners', 'radius', 0, 36, 'px'),
     h('h2', {}, 'Highlight color'), choice('Color from', 'accentMode', { art: 'Album art', custom: 'My color' }), look.accentMode === 'custom' && color('My color', 'accent'),
     h('h2', {}, 'Background'), choice('Show', 'bg', { art: 'Album art', color: 'Color', photo: 'My picture' }), photo,
@@ -868,6 +951,7 @@ function drawBar() {
   fillRange(bar.vol); tick();
 }
 function tick() {
+  if (now.playing && Date.now() - rememberedAt > 5000) remember();
   if (!bar || dragging) return;
   bar.seek.max = now.dur || 1; bar.seek.value = position(); fillRange(bar.seek);
   bar.pos.textContent = time(position()); bar.dur.textContent = time(now.dur);
@@ -896,10 +980,10 @@ async function showApp() {
   shown = null; me = null; playlists = [];
   const lists = h('nav', { class: 'lists', 'aria-label': 'Playlists' });
   $('#root').replaceChildren(h('div', { class: 'app' },
-    h('aside', { class: 'side glass' }, h('nav', {}, nav('#/home', 'home', 'Home'), nav('#/search', 'search', 'Search'), nav('#/liked', 'heart', 'Liked Songs'), nav('#/options', 'options', 'Options')),
+    h('aside', { class: 'side glass' }, h('nav', {}, nav('#/home', 'home', 'Home'), nav('#/search', 'search', 'Search'), nav('#/liked', 'heart', 'Liked Songs'), nav('#/stats', 'stats', 'Stats'), nav('#/options', 'options', 'Options')),
       lists, h('button', { class: 'nav', title: 'Sign out', onclick: () => logout() }, icon('out'), h('span', {}, 'Sign out'))),
     h('main', { class: 'main glass' }), buildBar()));
-  setMini(false); drawBar(); startSdk(); route(); poll(true);
+  setMini(false); restoreLast(); drawBar(); startSdk(); route(); poll(true);
   clearInterval(pollTimer); clearInterval(tickTimer);
   pollTimer = setInterval(poll, 5000); tickTimer = setInterval(tick, 250);
   try {
@@ -939,7 +1023,7 @@ addEventListener('keydown', e => {
   if (mini && ['f', 'q', 's', '/'].includes(e.key)) return;
   if (keys[e.key]) { e.preventDefault(); keys[e.key](); }
 });
-applyLook(); syncDesktop();
+applyLook(); syncDesktop(); tidyPhotos();
 const autoCheck = () => look.updates === 'on' && !$('#update') && checkForUpdate(false);
 setTimeout(autoCheck, 4000); setInterval(autoCheck, 6 * 3600 * 1000);
 (async () => {

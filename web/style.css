@@ -244,3 +244,17 @@ dialog:has(.sharecard) { width: min(560px, calc(100% - 32px)); }
 dialog .looks + .note { margin-top: 14px; }
 @container (max-width: 460px) { .acts .share { display: none; } }
 .head .pill + .pill { margin-left: 8px; }
+
+/* Saved looks */
+.saved { display: inline-flex; align-items: center; border-radius: 99px; background: rgba(var(--ink), .14); border: 2px solid transparent; }
+.saved.on { border-color: var(--accent); }
+.saved > button:first-child { display: flex; align-items: center; gap: 10px; padding: 8px 4px 8px 12px; font-weight: 650; max-width: 220px; }
+.saved i { width: 20px; height: 20px; border-radius: 50%; border: 1px solid rgba(var(--ink), .35); flex: none; }
+
+/* Stats */
+.range { max-width: 380px; margin-top: 18px; }
+.ranked { counter-reset: rank; }
+.ranked > * { counter-increment: rank; }
+.ranked .row { position: relative; padding-left: 48px; }
+.ranked .row::before { content: counter(rank); position: absolute; left: 0; width: 34px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+.ranked .card b::before { content: counter(rank) ". "; color: var(--muted); }
