@@ -258,3 +258,14 @@ dialog .looks + .note { margin-top: 14px; }
 .ranked .row { position: relative; padding-left: 48px; }
 .ranked .row::before { content: counter(rank); position: absolute; left: 0; width: 34px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
 .ranked .card b::before { content: counter(rank) ". "; color: var(--muted); }
+
+/* Pinned playlists */
+.pl { position: relative; }
+.pl .pin { position: absolute; right: 4px; top: 6px; width: 34px; height: 34px; opacity: 0; }
+.pl .pin svg { width: 16px; height: 16px; }
+.pl .pin.on, .pl:hover .pin, .pl .pin:focus-visible { opacity: 1; }
+.pl:is(:hover, .pinned, :focus-within) .nav { padding-right: 40px; }
+.pl.pinned + .pl:not(.pinned) { margin-top: 9px; padding-top: 9px; }
+.pl.pinned + .pl:not(.pinned)::before { content: ""; position: absolute; top: 0; left: 8px; right: 8px; border-top: 1px solid var(--line); }
+.pl.pinned + .pl:not(.pinned) .pin { top: 15px; }
+@media (max-width: 860px) { .pl .pin { display: none; } .pl .nav { padding-right: 0 !important; } }

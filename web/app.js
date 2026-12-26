@@ -33,6 +33,7 @@ const ICONS = {
   queue: 'M3 5h18v2H3zm0 6h18v2H3zm0 6h11v2H3z',
   options: 'M4 6h9v2H4zm13 0h3v2h-3zM14 4h2v6h-2zM4 16h3v2H4zm7 0h9v2h-9zM8 14h2v6H8zM4 11h16v2H4z',
   stats: 'M4 12h4v8H4zm6-8h4v16h-4zm6 5h4v11h-4z',
+  pin: 'M8 3h8v2l-1 1v5l3 3v2h-5v5l-1 1-1-1v-5H6v-2l3-3V6L8 5z',
   play: 'M7 4l13 8-13 8z', pause: 'M6 4h4v16H6zm8 0h4v16h-4z',
   next: 'M5 5l10 7-10 7zm11 0h3v14h-3z', prev: 'M19 5v14L9 12zM5 5h3v14H5z',
   shuffle: 'M16 4l5 4-5 4V9h-1.500L7 18H3v-2h3l7.500-9H16zM3 6h4l2.400 3-1.300 1.500L6 8H3zm13 6l5 4-5 4v-3h-2.500l-2.400-2.900 1.300-1.600L14.500 15H16z',
@@ -127,7 +128,7 @@ async function api(path, { method = 'GET', body, retried } = {}) {
 }
 
 /* ---------- playback ---------- */
-let sdk, localId, pollTimer, tickTimer;
+let sdk, localId, pollTimer, tickTimer, opening = null;
 const now = { track: null, playing: false, pos: 0, at: 0, dur: 0, shuffle: false, repeat: 'off', device: null, volume: 60, liked: null,
   context: null, upcoming: [], resume: null };   // resume: what was playing when the app was last closed, until something plays
 const isLocal = () => localId && now.device === localId;
@@ -140,7 +141,12 @@ function startSdk() {
       name: DEVICE_NAME, volume: now.volume / 100, enableMediaSession: true,
       getOAuthToken: cb => accessToken().then(cb, () => {}),
     });
-    p.addListener('ready', ({ device_id }) => { localId = device_id; });
+    p.addListener('ready', async ({ device_id }) => {
+      localId = device_id;
+      if (!opening) return;
+      const checked = opening; opening = null; await checked;   // know first whether music is already playing on another device
+      if (look.open === 'play' && now.resume) attempt(resume)();
+    });
     p.addListener('not_ready', () => { localId = null; });
     p.addListener('player_state_changed', s => {
       if (!s) { if (isLocal()) now.device = null; return; }
@@ -175,7 +181,7 @@ function setNow(patch) {
   const before = now.track?.uri;
   Object.assign(now, patch, { at: Date.now() });
   if (now.track?.uri !== before) { now.liked = null; checkLiked(); paintArt(); markRows(); refreshQueue(600); }
-  drawBar(); remember();
+  drawBar(); remember(); notePlaylist();
 }
 
 /* Keeps the current song, position and list, so reopening the app can carry on from there. */
@@ -373,7 +379,7 @@ function header(x, sub, uri, total) {          // total: a function giving the n
   const go = shuffle => attempt(() => total ? playAll(uri, shuffle, total()) : play({ context_uri: uri }));
   return h('div', { class: 'head' }, art(x, 300), h('div', {}, h('h1', {}, x.name), h('p', { class: 'muted' }, sub),
     uri && h('button', { class: 'pill', onclick: go(false) }, icon('play'), 'Play'),
-    uri && total && h('button', { class: 'pill quiet', onclick: go(true) }, icon('shuffle'), 'Shuffle'), uri && h('span', { class: 'tools' }, button('share', 'Share', () => share({ ...x, uri })))));
+    uri && total && h('button', { class: 'pill quiet', onclick: go(true) }, icon('shuffle'), 'Shuffle'), uri && h('span', { class: 'tools' }, playlists.some(p => p.id === playlistId(uri)) && pinButton(x), button('share', 'Share', () => share({ ...x, uri })))));
 }
 
 /* ---------- editing playlists ---------- */
@@ -402,17 +408,60 @@ async function mayEdit() {
   if (await dialog('Allow playlist editing', h('p', { class: 'note' }, 'Spotify needs your permission before this app can change your playlists. You’ll sign in once more, and the music will stop for a moment.'), 'Continue')) await login(store.get('client'));
   return false;
 }
+/* Sidebar order: pinned first, then most recently played, then the rest as Spotify lists them. */
+let pins = store.get('pins') || [], played = store.get('played') || {}, noted = null, historyAt = 0, sortWaiting = false;
+const playlistId = uri => /(?:^|:)playlist:(\w+)$/.exec(uri || '')?.[1] || null;
+function sortedPlaylists() {
+  const rank = p => pins.includes(p.id) ? pins.indexOf(p.id) : Infinity;
+  return [...playlists].sort((a, b) => { const x = rank(a), y = rank(b); return x !== y ? (x < y ? -1 : 1) : x !== Infinity ? 0 : (played[b.id] || 0) - (played[a.id] || 0); });
+}
+function markPlayed(times) {
+  let changed = false;
+  for (const [id, at] of times) if (at > (played[id] || 0)) { played[id] = at; changed = true; }
+  if (!changed) return;
+  try { store.set('played', played); } catch { /* storage is full: the order still works until the app closes */ }
+  const box = $('.lists');
+  if (box?.matches(':hover')) sortWaiting = true; else drawPlaylists();   // don't move things from under the pointer
+}
+function notePlaylist() {
+  if (!now.playing) return;
+  const id = playlistId(now.context);
+  if (id !== noted) { noted = id; if (id) markPlayed([[id, Date.now()]]); }
+}
+async function loadHistory() {                         // also covers what was played on other devices
+  historyAt = Date.now();
+  try {
+    const r = await api('/me/player/recently-played?limit=50');
+    markPlayed(r.items.map(i => [playlistId(i.context?.uri), Date.parse(i.played_at)]).filter(([id, at]) => id && at));
+  } catch { /* the saved order is used */ }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && bar && Date.now() - historyAt > 300000) loadHistory(); });
+function togglePin(p) {
+  const list = pins.includes(p.id) ? pins.filter(x => x !== p.id) : [...pins, p.id];
+  store.set('pins', list); pins = list; drawPlaylists();
+  document.querySelectorAll(`[data-pin="${p.id}"]`).forEach(b => paintPin(b, p));
+}
+function paintPin(b, p) {
+  const on = pins.includes(p.id), label = `${on ? 'Unpin' : 'Pin'} ${p.name}`;
+  b.classList.toggle('on', on); b.title = label; b.setAttribute('aria-label', label); return b;
+}
+function pinButton(p) {
+  const b = button('pin', 'Pin', attempt(async () => togglePin(p)), 'pin'); b.dataset.pin = p.id; return paintPin(b, p);
+}
 function drawPlaylists() {
   const box = $('.lists'); if (!box) return;
+  sortWaiting = false;
+  const top = box.scrollTop, focus = box.contains(document.activeElement) && document.activeElement, key = focus && (focus.dataset.pin ? `[data-pin="${focus.dataset.pin}"]` : `[href="${focus.getAttribute('href')}"]`);
   box.replaceChildren(h('button', { class: 'nav', title: 'New playlist', onclick: attempt(() => createPlaylist()) }, h('span', { class: 'ph new' }, icon('plus')), h('span', {}, 'New playlist')),
-    ...playlists.map(p => h('a', { class: 'nav', href: '#/playlist/' + p.id, title: p.name }, art(p, 60), h('span', { class: 'cut' }, p.name))));
-  markNav();
+    ...sortedPlaylists().map(p => h('div', { class: 'pl' + (pins.includes(p.id) ? ' pinned' : '') },
+      h('a', { class: 'nav', href: '#/playlist/' + p.id, title: p.name }, art(p, 60), h('span', { class: 'cut' }, p.name)), pinButton(p))));
+  markNav(); box.scrollTop = top; if (key) box.querySelector(key)?.focus({ preventScroll: true });
 }
 async function createPlaylist(track) {
   if (!await mayEdit()) return;
   const name = await askName('New playlist', 'Create'); if (!name) return;
   const p = await api('/me/playlists', { method: 'POST', body: { name, public: false } });
-  playlists.unshift(p); drawPlaylists();
+  playlists.unshift(p); drawPlaylists(); markPlayed([[p.id, Date.now()]]);   // a new playlist starts at the top
   if (track) await putIn(p, track); else location.hash = '#/playlist/' + p.id;
 }
 async function putIn(p, track) {
@@ -513,7 +562,7 @@ function editablePlaylist(p, page) {
     owner && button('bin', 'Delete playlist', change(async () => {
       if (!await dialog(`Delete “${p.name}”?`, h('p', { class: 'note' }, 'This removes it from your Spotify on every device. The songs themselves stay on Spotify.'), 'Delete', true)) return;
       await api('/me/library?uris=' + encodeURIComponent('spotify:playlist:' + p.id), { method: 'DELETE' });
-      playlists = playlists.filter(x => x.id !== p.id); drawPlaylists(); toast(`Deleted “${p.name}”`);
+      playlists = playlists.filter(x => x.id !== p.id); if (pins.includes(p.id)) togglePin(p); else drawPlaylists(); toast(`Deleted “${p.name}”`);
       if (box.isConnected) location.hash = '#/home';
     })));
   top.querySelector('.tools').before(tools);
@@ -805,7 +854,7 @@ const keyRows = () => Object.entries(ACTIONS).map(([a, name]) => h('div', { clas
   h('span', { class: 'taken muted' }, keys[a] && takenKeys.has(a) ? 'Used by another app' : '')));
 
 /* ---------- options ---------- */
-const DEFAULTS = { clear: 54, blur: 34, tint: '#10181d', accentMode: 'art', accent: '#a9d3e0', bg: 'art', bgColor: '#35525c', bgLight: 72, photo: 'photo', radius: 20, size: 100, font: 'segoe', updates: 'on', hotkeys: 'on', close: 'tray' };
+const DEFAULTS = { clear: 54, blur: 34, tint: '#10181d', accentMode: 'art', accent: '#a9d3e0', bg: 'art', bgColor: '#35525c', bgLight: 72, photo: 'photo', radius: 20, size: 100, font: 'segoe', updates: 'on', hotkeys: 'on', close: 'tray', open: 'paused' };
 const PRESETS = {
   Frosted: {}, Clear: { clear: 82, blur: 14, bgLight: 60 },
   Smoke: { clear: 22, blur: 50, tint: '#0b0c0e', bgLight: 55 }, Light: { clear: 40, blur: 40, tint: '#f1f5f6', bgLight: 100 },
@@ -896,10 +945,11 @@ function optionsPage() {
     look.bg !== 'color' && slider('Brightness', 'bgLight', 20, 120, '%'),
     h('h2', {}, 'Text'), slider('Size', 'size', 80, 140, '%'),
     field('Font', h('select', { class: 'field', onchange: e => change({ font: e.target.value }) }, Object.entries(FONTS).map(([k, [name]]) => h('option', { value: k, selected: look.font === k }, name))), ''),
-    h('button', { class: 'pill quiet more', onclick: () => { change({ ...DEFAULTS, updates: look.updates, hotkeys: look.hotkeys, close: look.close }); redraw(); } }, 'Reset to default'),
+    h('button', { class: 'pill quiet more', onclick: () => { change({ ...DEFAULTS, updates: look.updates, hotkeys: look.hotkeys, close: look.close, open: look.open }); redraw(); } }, 'Reset to default'),
     desktop && [h('h2', {}, 'Global shortcuts'), h('p', { class: 'note' }, 'These work while you’re in a game or another app. Click one, then press the new keys. Backspace clears it, Esc cancels.'),
       choice('Shortcuts', 'hotkeys', { on: 'On', off: 'Off' }), look.hotkeys === 'on' && [keyRows(),
         h('button', { class: 'pill quiet more', onclick: () => { keys = { ...DEFAULT_KEYS }; store.set('keys', keys); syncDesktop(); drawKeys(); } }, 'Reset shortcuts')]],
+    h('h2', {}, 'When the app opens'), choice('Your last song', 'open', { paused: 'Waits for you', play: 'Starts playing' }),
     desktop && [h('h2', {}, 'Closing the window'), choice('Clicking X', 'close', { tray: 'Keeps playing', exit: 'Exits the app' }),
       h('p', { class: 'note' }, 'When it keeps playing, you’ll find Glass Player in the tray next to the clock.')],
     desktop && [h('h2', {}, 'Updates'), h('p', { class: 'note' }, `You have version ${window.glassVersion}.`), choice('Check by itself', 'updates', { on: 'On', off: 'Off' }),
@@ -978,13 +1028,14 @@ function toggleFull() {
 const nav = (href, name, label) => h('a', { class: 'nav', href, title: label }, icon(name), h('span', {}, label));
 async function showApp() {
   shown = null; me = null; playlists = [];
-  const lists = h('nav', { class: 'lists', 'aria-label': 'Playlists' });
+  const lists = h('nav', { class: 'lists', 'aria-label': 'Playlists', onmouseleave: () => { if (sortWaiting) drawPlaylists(); } });
   $('#root').replaceChildren(h('div', { class: 'app' },
     h('aside', { class: 'side glass' }, h('nav', {}, nav('#/home', 'home', 'Home'), nav('#/search', 'search', 'Search'), nav('#/liked', 'heart', 'Liked Songs'), nav('#/stats', 'stats', 'Stats'), nav('#/options', 'options', 'Options')),
       lists, h('button', { class: 'nav', title: 'Sign out', onclick: () => logout() }, icon('out'), h('span', {}, 'Sign out'))),
     h('main', { class: 'main glass' }), buildBar()));
-  setMini(false); restoreLast(); drawBar(); startSdk(); route(); poll(true);
+  setMini(false); restoreLast(); drawBar(); opening = poll(true); startSdk(); route();
   clearInterval(pollTimer); clearInterval(tickTimer);
+  loadHistory(); noted = null;
   pollTimer = setInterval(poll, 5000); tickTimer = setInterval(tick, 250);
   try {
     let page = await api('/me/playlists?limit=50');
