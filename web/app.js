@@ -198,7 +198,22 @@ async function playAll(uri, shuffle, total) {
   if (total === 0) throw new Error('There are no songs here yet.');
   // Without a random start, Spotify would open a shuffled playlist with its first song every time.
   const start = shuffle && total ? Math.floor(Math.random() * total) : 0;
-  await play({ context_uri: uri, offset: { position: start } });
+  await playAs({ context_uri: uri, offset: { position: start } }, shuffle);
+}
+/* Spotify can't play Liked Songs as one list, so this sends up to 100 of them: the newest, or a random mix. */
+async function playLiked(shuffle, total) {
+  if (!total) throw new Error('You haven’t liked any songs yet.');
+  sdk?.activateElement?.();                         // must happen right after the click, before loading anything
+  const mix = list => { for (let i = list.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [list[i], list[j]] = [list[j], list[i]]; } return list; };
+  let starts = Array.from({ length: Math.ceil(total / 50) }, (_, i) => i * 50);
+  starts = shuffle ? mix(starts).slice(0, 6) : starts.slice(0, 2);
+  const parts = await Promise.all(starts.map(o => api(`/me/tracks?limit=50&offset=${o}`)));
+  const uris = parts.flatMap(p => unwrap(p.items)).map(t => t.uri).filter(u => !u.startsWith('spotify:local'));
+  if (!uris.length) throw new Error('None of these songs can be played here.');
+  await playAs({ uris: (shuffle ? mix(uris) : uris).slice(0, 100), offset: { position: 0 } }, shuffle);
+}
+async function playAs(body, shuffle) {
+  await play(body);
   const set = () => command('shuffle?state=' + shuffle);
   try { await set(); }
   catch (e) {                                       // the player can need a moment to wake up after its first play
@@ -562,7 +577,9 @@ const pages = {
   },
   async liked() {
     const page = await api('/me/tracks?limit=50');
-    return [h('h1', {}, 'Liked Songs'), h('p', { class: 'note', style: 'margin-bottom:18px' }, `${page.total} songs`), pagedRows(page)];
+    return [h('h1', {}, 'Liked Songs'), h('p', { class: 'note' }, count(page.total)),
+      h('div', { class: 'looks', style: 'margin:16px 0 20px' }, h('button', { class: 'pill', onclick: attempt(() => playLiked(false, page.total)) }, icon('play'), 'Play'),
+        h('button', { class: 'pill quiet', onclick: attempt(() => playLiked(true, page.total)) }, icon('shuffle'), 'Shuffle')), pagedRows(page)];
   },
   async playlist(id) {
     const p = await api('/playlists/' + id);
