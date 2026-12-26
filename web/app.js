@@ -215,12 +215,14 @@ const act = {
     now.volume = v; store.set('volume', v);
     if (isLocal() || !now.device) await sdk?.setVolume(v / 100); else await command('volume?volume_percent=' + v);
   }),
-  like: attempt(async () => {
+  like: attempt(async fromShortcut => {
     if (!now.track) return;
     const uri = now.track.uri, on = !now.liked;
     await api('/me/library?uris=' + encodeURIComponent(uri), { method: on ? 'PUT' : 'DELETE' });
     if (now.track.uri === uri) { now.liked = on; drawBar(); }
-    toast(on ? 'Added to Liked Songs' : 'Removed from Liked Songs');
+    const done = on ? 'Added to Liked Songs' : 'Removed from Liked Songs';
+    toast(done);
+    if (fromShortcut === true) desktop?.postMessage(`notify:${done}: ${now.track.name}`);
   }),
   queue: attempt(async t => { await command('queue?uri=' + encodeURIComponent(t.uri), 'POST'); toast(`Added “${t.name}” to the queue`); refreshQueue(500); }),
 };
@@ -421,6 +423,8 @@ let askedForUpdate = false;
 function checkForUpdate(asked) { askedForUpdate = asked; desktop?.postMessage('update:check'); }
 desktop?.addEventListener?.('message', e => {
   const [topic, what, detail] = String(e.data).split('|');
+  if (topic === 'act') return remote(what, detail === 'global');
+  if (topic === 'keys') { takenKeys = new Set(what.split(',')); return drawKeys(); }
   if (topic !== 'update') return;
   if (what === 'available') showUpdate(detail);
   else if (what === 'none') { if (askedForUpdate) toast('You have the latest version.'); }
@@ -434,8 +438,64 @@ function showUpdate(version) {
     h('div', {}, h('b', {}, `Version ${version} is ready`), h('div', { class: 'muted' }, 'The app will close and reopen.')), go, button('close', 'Later', () => $('#update').remove())));
 }
 
+/* ---------- tray and global shortcuts (Windows app only) ---------- */
+const ACTIONS = { toggle: 'Play or pause', next: 'Next song', prev: 'Previous song', louder: 'Volume up', quieter: 'Volume down', like: 'Like or unlike', mini: 'Mini player' };
+const ALT = 1, CTRL = 2, SHIFT = 4;                      // each shortcut is [modifiers, Windows key code] or null
+const DEFAULT_KEYS = { toggle: [3, 32], next: [3, 39], prev: [3, 37], louder: [3, 38], quieter: [3, 40], like: [3, 76], mini: [3, 77] };
+let keys = { ...DEFAULT_KEYS, ...store.get('keys') }, takenKeys = new Set(), recording = null, traySong;
+const KEY_NAMES = { 8: 'Backspace', 9: 'Tab', 13: 'Enter', 19: 'Pause', 32: 'Space', 33: 'Page Up', 34: 'Page Down', 35: 'End', 36: 'Home', 37: 'Left', 38: 'Up', 39: 'Right', 40: 'Down', 45: 'Insert', 46: 'Delete',
+  106: 'Num *', 107: 'Num +', 109: 'Num -', 110: 'Num .', 111: 'Num /', 186: ';', 187: '=', 188: ',', 189: '-', 190: '.', 191: '/', 192: '`', 219: '[', 220: '\\', 221: ']', 222: "'" };
+const keyName = k => KEY_NAMES[k] || (k >= 112 && k <= 135 ? 'F' + (k - 111) : k >= 96 && k <= 105 ? 'Num ' + (k - 96) : k >= 48 && k <= 90 ? String.fromCharCode(k) : 'Key ' + k);
+const keyLabel = v => v ? [v[0] & CTRL && 'Ctrl', v[0] & ALT && 'Alt', v[0] & SHIFT && 'Shift', keyName(v[1])].filter(Boolean).join(' + ') : 'Not set';
+function syncDesktop() {
+  if (!desktop) return;
+  desktop.postMessage('close:' + (look.close === 'exit' ? 'exit' : 'tray'));
+  const on = look.hotkeys === 'on' && !recording;        // paused while a new shortcut is being pressed
+  desktop.postMessage('keys:' + (on ? Object.keys(ACTIONS).filter(a => keys[a]).map(a => `${a}=${keys[a]}`).join(';') : ''));
+}
+function remote(what, fromShortcut) {
+  if (!bar) return;
+  if (what === 'louder' || what === 'quieter') { act.volume(Math.max(0, Math.min(100, now.volume + (what === 'louder' ? 5 : -5)))); drawBar(); }
+  else if (what === 'mini-on' || what === 'mini-off') { if (mini !== (what === 'mini-on')) setMini(!mini); }
+  else if (what === 'mini') setMini(!mini);
+  else if (what === 'like') act.like(fromShortcut);
+  else if (['toggle', 'next', 'prev'].includes(what)) act[what]();
+}
+function tellTray() {
+  const t = now.track, info = (now.playing ? '1' : '0') + '\n' + (t ? `${t.name} · ${t.artists?.map(a => a.name).join(', ') || t.show?.name || ''}` : '');
+  if (desktop && info !== traySong) { traySong = info; desktop.postMessage('now:' + info); }
+}
+function drawKeys() {
+  document.querySelectorAll('[data-key]').forEach(b => {
+    const a = b.dataset.key, off = keys[a] && takenKeys.has(a);
+    b.textContent = recording === a ? 'Press the keys…' : keyLabel(keys[a]);
+    b.classList.toggle('recording', recording === a);
+    b.parentElement.querySelector('.taken').textContent = off && recording !== a ? 'Used by another app' : '';
+  });
+}
+function record(action) {
+  recording = action; syncDesktop(); drawKeys();
+}
+addEventListener('keydown', e => {
+  if (!recording) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  const k = e.keyCode, mods = (e.altKey && ALT) | (e.ctrlKey && CTRL) | (e.shiftKey && SHIFT);
+  if ([16, 17, 18, 91, 92, 229].includes(k)) return;     // still holding modifiers
+  if (k === 27) return record(null);
+  if (!mods && (k === 8 || k === 46)) keys[recording] = null;
+  else if (!(mods & (ALT | CTRL)) && !(k >= 112 && k <= 135)) return toast('Include Ctrl or Alt, so it doesn’t get in the way of typing.');
+  else {
+    for (const a of Object.keys(keys)) if (a !== recording && String(keys[a]) === String([mods, k])) keys[a] = null;
+    keys[recording] = [mods, k];
+  }
+  store.set('keys', keys); record(null);
+}, true);
+const keyRows = () => Object.entries(ACTIONS).map(([a, name]) => h('div', { class: 'opt keys' }, h('span', {}, name),
+  h('button', { class: 'field', 'data-key': a, 'aria-label': 'Change shortcut: ' + name, onclick: () => record(a), onblur: () => { if (recording === a) record(null); } }, keyLabel(keys[a])),
+  h('span', { class: 'taken muted' }, keys[a] && takenKeys.has(a) ? 'Used by another app' : '')));
+
 /* ---------- options ---------- */
-const DEFAULTS = { clear: 54, blur: 34, tint: '#10181d', accentMode: 'art', accent: '#a9d3e0', bg: 'art', bgColor: '#35525c', bgLight: 72, radius: 20, size: 100, font: 'segoe', updates: 'on' };
+const DEFAULTS = { clear: 54, blur: 34, tint: '#10181d', accentMode: 'art', accent: '#a9d3e0', bg: 'art', bgColor: '#35525c', bgLight: 72, radius: 20, size: 100, font: 'segoe', updates: 'on', hotkeys: 'on', close: 'tray' };
 const PRESETS = {
   Frosted: {}, Clear: { clear: 82, blur: 14, bgLight: 60 },
   Smoke: { clear: 22, blur: 50, tint: '#0b0c0e', bgLight: 55 }, Light: { clear: 40, blur: 40, tint: '#f1f5f6', bgLight: 100 },
@@ -467,6 +527,7 @@ function change(patch) {
   look = { ...look, ...patch };
   try { store.set('look', look); } catch { toast('That could not be saved.'); }
   applyLook();
+  if ('hotkeys' in patch || 'close' in patch) syncDesktop();
 }
 async function pickPhoto(file) {
   let img;
@@ -502,7 +563,12 @@ function optionsPage() {
     look.bg !== 'color' && slider('Brightness', 'bgLight', 20, 120, '%'),
     h('h2', {}, 'Text'), slider('Size', 'size', 80, 140, '%'),
     field('Font', h('select', { class: 'field', onchange: e => change({ font: e.target.value }) }, Object.entries(FONTS).map(([k, [name]]) => h('option', { value: k, selected: look.font === k }, name))), ''),
-    h('button', { class: 'pill quiet more', onclick: () => { change({ ...DEFAULTS, updates: look.updates }); redraw(); } }, 'Reset to default'),
+    h('button', { class: 'pill quiet more', onclick: () => { change({ ...DEFAULTS, updates: look.updates, hotkeys: look.hotkeys, close: look.close }); redraw(); } }, 'Reset to default'),
+    desktop && [h('h2', {}, 'Global shortcuts'), h('p', { class: 'note' }, 'These work while you’re in a game or another app. Click one, then press the new keys. Backspace clears it, Esc cancels.'),
+      choice('Shortcuts', 'hotkeys', { on: 'On', off: 'Off' }), look.hotkeys === 'on' && [keyRows(),
+        h('button', { class: 'pill quiet more', onclick: () => { keys = { ...DEFAULT_KEYS }; store.set('keys', keys); syncDesktop(); drawKeys(); } }, 'Reset shortcuts')]],
+    desktop && [h('h2', {}, 'Closing the window'), choice('Clicking X', 'close', { tray: 'Keeps playing', exit: 'Exits the app' }),
+      h('p', { class: 'note' }, 'When it keeps playing, you’ll find Glass Player in the tray next to the clock.')],
     desktop && [h('h2', {}, 'Updates'), h('p', { class: 'note' }, `You have version ${window.glassVersion}.`), choice('Check by itself', 'updates', { on: 'On', off: 'Off' }),
       h('button', { class: 'pill quiet more', onclick: () => checkForUpdate(true) }, 'Check now')],
     desktop && [h('h2', {}, 'No sound?'), h('p', { class: 'note' }, 'If songs won’t play in this window, you can run the player in Microsoft Edge instead. You’ll need to connect your account there once.'),
@@ -511,7 +577,7 @@ function optionsPage() {
 
 /* ---------- player bar ---------- */
 let bar, dragging = false;
-const fillRange = el => el.style.setProperty('--p', (el.value / el.max * 100 || 0) + '%');
+const fillRange = el => el.style.setProperty('--p', ((el.value - el.min) / (el.max - el.min) * 100 || 0) + '%');
 function buildBar() {
   const b = bar = {
     track: h('div', { class: 'track' }),
@@ -531,6 +597,7 @@ function buildBar() {
 }
 let shown;
 function drawBar() {
+  tellTray();
   if (!bar) return;
   const t = now.track;
   if (t && shown !== t.uri) {
@@ -621,7 +688,7 @@ addEventListener('keydown', e => {
   if (mini && ['f', 'q', '/'].includes(e.key)) return;
   if (keys[e.key]) { e.preventDefault(); keys[e.key](); }
 });
-applyLook();
+applyLook(); syncDesktop();
 const autoCheck = () => look.updates === 'on' && !$('#update') && checkForUpdate(false);
 setTimeout(autoCheck, 4000); setInterval(autoCheck, 6 * 3600 * 1000);
 (async () => {

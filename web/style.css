@@ -207,3 +207,10 @@ body:has(.app.mini) #toast { bottom: 8px; padding: 7px 14px; font-size: 13px; }
 #update { position: fixed; top: 26px; right: 26px; z-index: 8; display: flex; align-items: center; gap: 14px; padding: 14px 12px 14px 18px; --glass: .88; }
 #update .pill:disabled { opacity: .7; cursor: default; }
 body:has(.app.mini) #update { display: none; }
+
+/* Shortcut rows */
+.opt.keys { grid-template-columns: 150px minmax(0, 220px) auto; }
+.opt.keys .field { padding: 8px 14px; text-align: left; }
+.opt.keys .field:hover { background: rgba(var(--ink), .18); }
+.opt.keys .recording { border-color: var(--accent); color: var(--accent); }
+.note + .opt { margin-top: 10px; }

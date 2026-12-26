@@ -11,6 +11,11 @@ Your sign-in and settings stay on your PC.
 Shortcuts: Space play/pause, Left/Right skip 10 seconds, N next, P previous, L like, Q queue,
 M mini player, F full screen view, / search.
 
+These also work from any other app, and can be changed in Options: Ctrl+Alt with Space (play/pause),
+Left/Right (previous/next), Up/Down (volume), L (like) and M (mini player).
+
+Closing the window keeps the music playing in the tray, next to the clock. Right-click the icon to exit.
+
 ## Working on it
 
 - `web/` is the player itself.

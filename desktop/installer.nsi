@@ -31,6 +31,10 @@ SetCompressor /SOLID lzma
         ${ExitDo}
       ${EndIf}
       IntOp $1 $1 + 1
+      ${If} $1 == 8   ; a copy hidden in the tray may not hear the polite request
+        nsExec::Exec 'taskkill /F /IM GlassPlayer.exe'
+        Pop $0
+      ${EndIf}
       ${If} $1 > 30
         MessageBox MB_OK "Glass Player is still open. Close it, then try again." /SD IDOK
         SetErrorLevel 1

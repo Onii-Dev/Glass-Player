@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Text.RegularExpressions;
+using System.Collections.Generic;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -14,9 +16,10 @@ namespace GlassPlayer
 {
     static class Program
     {
-        [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
-        [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
-        [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int RegisterWindowMessage(string name);
+        [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
+        [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int process);
+        public static readonly int ShowMessage = RegisterWindowMessage("GlassPlayer.Show");
 
         [STAThread]
         static void Main()
@@ -24,19 +27,15 @@ namespace GlassPlayer
             bool first;
             using (new Mutex(true, "GlassPlayer.SingleInstance", out first))
             {
-                if (!first) { FocusRunningCopy(); return; }
+                if (!first)   // ask the running copy to show itself, even if it's hidden in the tray
+                {
+                    AllowSetForegroundWindow(-1);
+                    PostMessage((IntPtr)0xFFFF, ShowMessage, IntPtr.Zero, IntPtr.Zero);
+                    return;
+                }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new PlayerWindow());
-            }
-        }
-        static void FocusRunningCopy()
-        {
-            int me = Process.GetCurrentProcess().Id;
-            foreach (var p in Process.GetProcessesByName("GlassPlayer").Where(p => p.Id != me && p.MainWindowHandle != IntPtr.Zero))
-            {
-                if (IsIconic(p.MainWindowHandle)) ShowWindow(p.MainWindowHandle, 9);
-                SetForegroundWindow(p.MainWindowHandle);
             }
         }
     }
@@ -54,10 +53,18 @@ namespace GlassPlayer
         LoopbackServer server;
         readonly Updater updater;
         static readonly Size SmallestFull = new Size(480, 560), MiniSize = new Size(400, 124);
-        bool mini, wasMaximized, canDragPage;
+        bool mini, wasMaximized, canDragPage, closeToTray;
         Rectangle fullBounds;
         Point? miniAt;
         Color titleColor;
+
+        [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+        [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint key);
+        [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
+        sealed class Hotkey { public string Action; public uint Mods, Key; }
+        readonly List<Hotkey> hotkeys = new List<Hotkey>();
+        readonly NotifyIcon tray = new NotifyIcon { Text = "Glass Player" };
+        readonly ToolStripMenuItem trayPlay = new ToolStripMenuItem("Play");
 
         public PlayerWindow()
         {
@@ -70,6 +77,7 @@ namespace GlassPlayer
             Size = new Size(1320, 860);
             RestoreBounds_();
             Controls.Add(view);
+            BuildTray();
             Load += async (s, e) =>
             {
                 try { await Start(); }
@@ -82,7 +90,7 @@ namespace GlassPlayer
                 catch (Exception ex) { MessageBox.Show("Glass Player couldn't start.\n\n" + ex.Message, Text); Close(); }
             };
             FormClosing += (s, e) => SaveBounds();
-            FormClosed += (s, e) => { if (server != null) server.Dispose(); };
+            FormClosed += (s, e) => { if (server != null) server.Dispose(); tray.Visible = false; tray.Dispose(); };
         }
 
         async System.Threading.Tasks.Task Start()
@@ -127,6 +135,11 @@ namespace GlassPlayer
                 else if (msg == "mini:on") SetMini(true);
                 else if (msg == "mini:off") SetMini(false);
                 else if (msg == "update:check") CheckForUpdate();
+                else if (msg == "close:tray") closeToTray = true;
+                else if (msg == "close:exit") closeToTray = false;
+                else if (msg.StartsWith("keys:", StringComparison.Ordinal)) SetHotkeys(msg.Substring(5));
+                else if (msg.StartsWith("now:", StringComparison.Ordinal)) ShowInTray(msg.Substring(4));
+                else if (msg.StartsWith("notify:", StringComparison.Ordinal)) tray.ShowBalloonTip(2500, "Glass Player", msg.Substring(7), ToolTipIcon.None);
                 else if (msg == "update:install") InstallUpdate();
                 else if (msg.StartsWith("titlebar:#", StringComparison.Ordinal)) { try { SetTitleBar(ColorTranslator.FromHtml(msg.Substring(9))); } catch (Exception) { } }
             };
@@ -153,6 +166,7 @@ namespace GlassPlayer
             catch (Exception ex) { Tell("error|The update didn't install. " + ex.Message); }
         }
         void Tell(string update) { if (!IsDisposed && view.CoreWebView2 != null) view.CoreWebView2.PostWebMessageAsString("update|" + update); }
+        void Act(string action) { if (!IsDisposed && view.CoreWebView2 != null) view.CoreWebView2.PostWebMessageAsString("act|" + action); }
 
         // Sign-in happens in the user's normal browser. Spotify then sends it to 127.0.0.1, where we pick up the reply.
         void SignIn(string url)
@@ -161,8 +175,7 @@ namespace GlassPlayer
             {
                 if (server != null) { server.Dispose(); server = null; }
                 view.CoreWebView2.Navigate(Origin + "/callback" + query);
-                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-                Activate();
+                Reveal();
             })))) return;
             Open(url);
         }
@@ -190,6 +203,69 @@ namespace GlassPlayer
             try { Process.Start(new ProcessStartInfo(u.AbsoluteUri) { UseShellExecute = true }); }
             catch (Exception) { MessageBox.Show("Couldn't open your web browser. Go to:\n" + u.AbsoluteUri, "Glass Player"); }
         }
+
+        void BuildTray()
+        {
+            var menu = new ContextMenuStrip();
+            trayPlay.Click += (s, e) => Act("toggle");
+            menu.Items.Add(trayPlay);
+            menu.Items.Add("Next", null, (s, e) => Act("next"));
+            menu.Items.Add("Previous", null, (s, e) => Act("prev"));
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Open Glass Player", null, (s, e) => { Reveal(); Act("mini-off"); });
+            menu.Items.Add("Mini player", null, (s, e) => { Reveal(); Act("mini-on"); });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("Exit", null, (s, e) => Close());
+            tray.Icon = Icon; tray.ContextMenuStrip = menu; tray.Visible = true;
+            tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) Reveal(); };
+        }
+        // info: "1" or "0" for playing, a line break, then the song
+        void ShowInTray(string info)
+        {
+            trayPlay.Text = info.StartsWith("1", StringComparison.Ordinal) ? "Pause" : "Play";
+            var song = info.Length > 2 ? info.Substring(2) : "Glass Player";
+            tray.Text = song.Length > 63 ? song.Substring(0, 62) + "\u2026" : song;   // Windows allows 63 characters
+        }
+        void Reveal()
+        {
+            if (!Visible) Show();
+            if (WindowState == FormWindowState.Minimized) ShowWindow(Handle, 9);   // back to normal or maximized, whichever it was
+            Activate();
+        }
+        void HideToTray()
+        {
+            Hide();
+            var seen = Path.Combine(data, "tray-hint");
+            try
+            {
+                if (File.Exists(seen)) return;
+                Directory.CreateDirectory(data); File.WriteAllText(seen, "");
+            }
+            catch (IOException) { }
+            tray.ShowBalloonTip(6000, "Glass Player is still running", "Click this icon to bring it back, or right-click it to exit. You can change this in Options.", ToolTipIcon.None);
+        }
+
+        // spec: "action=modifiers,key;..." using Windows' own numbers for the keys
+        void SetHotkeys(string spec)
+        {
+            for (int i = 0; i < hotkeys.Count; i++) UnregisterHotKey(Handle, i + 1);
+            hotkeys.Clear();
+            foreach (Match m in Regex.Matches(spec, @"([a-z]{1,20})=([1-7]|0),(\d{1,3})(?:;|$)"))
+                hotkeys.Add(new Hotkey { Action = m.Groups[1].Value, Mods = uint.Parse(m.Groups[2].Value), Key = uint.Parse(m.Groups[3].Value) });
+            var taken = RegisterHotkeys();
+            view.CoreWebView2.PostWebMessageAsString("keys|" + string.Join(",", taken));
+        }
+        List<string> RegisterHotkeys()
+        {
+            var taken = new List<string>();
+            for (int i = 0; i < hotkeys.Count; i++)
+            {
+                uint noRepeat = hotkeys[i].Action == "louder" || hotkeys[i].Action == "quieter" ? 0u : 0x4000u;
+                if (!RegisterHotKey(Handle, i + 1, hotkeys[i].Mods | noRepeat, hotkeys[i].Key)) taken.Add(hotkeys[i].Action);
+            }
+            return taken;
+        }
+        protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); RegisterHotkeys(); }
 
         // The mini player is this same window, made small and kept on top, so the music never stops.
         void SetMini(bool on)
@@ -224,13 +300,26 @@ namespace GlassPlayer
             int corners = on ? 2 : 0;   // rounded corners on Windows 11
             try { DwmSetWindowAttribute(Handle, 33, ref corners, 4); } catch (DllNotFoundException) { }
             SetTitleBar(titleColor);
-            view.Focus();
+            if (ActiveForm == this) view.Focus();   // don't pull focus from another app when a global shortcut did this
         }
         static Size MiniPixels(int dpi) { return new Size(MiniSize.Width * dpi / 96, MiniSize.Height * dpi / 96); }
         int WindowDpi() { try { return (int)GetDpiForWindow(Handle); } catch (EntryPointNotFoundException) { return DeviceDpi; } }
         static bool OnScreen(Rectangle r) { return Screen.AllScreens.Any(x => x.WorkingArea.Contains(r.X + r.Width / 2, r.Y + r.Height / 2)); }
         protected override void WndProc(ref Message m)
         {
+            // The X, Alt+F4 and the taskbar arrive as this command. The installer and Windows shutting down don't, so those really close it.
+            if (m.Msg == 0x0112 && (m.WParam.ToInt64() & 0xFFF0) == 0xF060 && closeToTray) { HideToTray(); return; }
+            if (m.Msg == Program.ShowMessage) { Reveal(); return; }
+            if (m.Msg == 0x0312)
+            {
+                int i = m.WParam.ToInt32() - 1;
+                if (i >= 0 && i < hotkeys.Count)
+                {
+                    bool away = !Visible || WindowState == FormWindowState.Minimized;
+                    if (hotkeys[i].Action == "mini" && away) { Reveal(); Act("mini-on"); } else Act(hotkeys[i].Action + "|global");
+                }
+                return;
+            }
             base.WndProc(ref m);
             if (m.Msg == 0x02E0 && mini) ClientSize = MiniPixels((int)(m.WParam.ToInt64() & 0xFFFF));   // moved to a screen with different scaling
         }
