@@ -96,7 +96,7 @@ h1 + h2 { margin-top: 22px; }
 .card.round img, .card.round .ph { border-radius: 50%; }
 .card b { display: block; font-weight: 600; }
 .card .muted { display: block; font-size: 13px; }
-.row { display: grid; grid-template-columns: 42px minmax(0, 1.5fr) minmax(0, 1fr) 34px 46px; gap: 14px; align-items: center; padding: 6px 10px; margin: 0 -10px; border-radius: 12px; }
+.row { display: grid; grid-template-columns: 42px minmax(0, 1.5fr) minmax(0, 1fr) auto 46px; gap: 14px; align-items: center; padding: 6px 10px; margin: 0 -10px; border-radius: 12px; }
 .row:hover, .row:focus-within { background: var(--hover); }
 .row img, .row .ph { width: 42px; height: 42px; border-radius: 8px; }
 .row .play { position: relative; border-radius: 8px; }
@@ -164,7 +164,7 @@ input[type=range]::-moz-range-thumb { width: 13px; height: 13px; border: 0; bord
 #toast.on { opacity: 1; transform: translate(-50%, 0); }
 
 @container (max-width: 680px) {
-  .row { grid-template-columns: 42px minmax(0, 1fr) 34px 46px; }
+  .row { grid-template-columns: 42px minmax(0, 1fr) auto 46px; }
   .row .album { display: none; }
 }
 @media (max-width: 1080px) {
@@ -214,3 +214,26 @@ body:has(.app.mini) #update { display: none; }
 .opt.keys .field:hover { background: rgba(var(--ink), .18); }
 .opt.keys .recording { border-color: var(--accent); color: var(--accent); }
 .note + .opt { margin-top: 10px; }
+
+/* Playlist editing */
+.acts { display: flex; }
+.ph.new { display: grid; place-items: center; }
+.lists .ph.new { width: 34px; height: 34px; }
+.tools { display: inline-flex; gap: 4px; margin-left: 10px; vertical-align: middle; }
+.editable .row { position: relative; cursor: grab; }
+.editable .row.dragging { opacity: .4; }
+.editable .row:is(.above, .below)::before { content: ""; position: absolute; left: 10px; right: 10px; height: 3px; border-radius: 3px; background: var(--accent); }
+.editable .row.above::before { top: -2px; }
+.editable .row.below::before { bottom: -2px; }
+dialog { width: min(420px, calc(100% - 32px)); padding: 24px; color: var(--text); --glass: .92; }
+dialog::backdrop { background: rgba(0, 0, 0, .45); }
+dialog h2 { margin: 0 0 16px; overflow-wrap: anywhere; }
+dialog .note { margin: 0; }
+dialog .buttons { display: flex; justify-content: flex-end; gap: 10px; margin-top: 22px; }
+.pill.danger { background: #b3261e; color: #fff; }
+.picks { max-height: 320px; overflow: auto; margin: 10px -10px 0; scrollbar-width: thin; }
+.picks [hidden] { display: none; }
+#toast.on { pointer-events: auto; }
+#toast button { margin-left: 14px; text-decoration: underline; font-weight: 700; }
+[hidden] { display: none !important; }
+.head .pill { vertical-align: middle; }

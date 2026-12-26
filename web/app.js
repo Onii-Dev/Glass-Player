@@ -4,7 +4,8 @@
 const REDIRECT = location.origin + '/callback';
 const SCOPES = 'streaming user-read-email user-read-private user-read-playback-state ' +
   'user-modify-playback-state user-read-currently-playing user-read-recently-played user-top-read ' +
-  'user-library-read user-library-modify playlist-read-private playlist-read-collaborative';
+  'user-library-read user-library-modify playlist-read-private playlist-read-collaborative ' +
+  'playlist-modify-private playlist-modify-public';
 const DEVICE_NAME = 'Glass Player';
 const desktop = window.chrome?.webview;   // set when running inside the Windows app
 
@@ -38,6 +39,7 @@ const ICONS = {
   device: 'M3 5h13v2H5v8h7v2H3zm12 4h6v11h-6zm3 6a1.500 1.500 0 1 0 0 3 1.500 1.500 0 0 0 0-3z',
   volume: 'M4 9h4l5-5v16l-5-5H4zm12-1.500a5 5 0 0 1 0 9z',
   expand: 'M4 4h7v2H6v5H4zm9 14h5v-5h2v7h-7z', mini: 'M3 4h18v7h-2V6H5v12h5v2H3zm9 9h9v7h-9z', full: 'M3 4h18v16H3zm2 2v12h14V6z', close: 'M6 4.600L12 10.600l6-6L19.400 6l-6 6 6 6-1.400 1.400-6-6-6 6L4.600 18l6-6-6-6z',
+  list: 'M3 5h13v2H3zm0 5h13v2H3zm0 5h8v2H3zm13-1h2v3h3v2h-3v3h-2v-3h-3v-2h3z', edit: 'M4 16.500V20h3.500L18 9.500 14.500 6zM16 4.500L19.500 8l1.200-1.200a1.200 1.200 0 0 0 0-1.700l-1.800-1.800a1.200 1.200 0 0 0-1.700 0z', bin: 'M9 3h6l1 2h4v2H4V5h4zM6 9h12l-1 12H7z',
   plus: 'M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6z', out: 'M4 4h8v2H6v12h6v2H4zm11 4l5 4-5 4v-3H9v-2h6z',
 };
 function icon(name) {
@@ -51,9 +53,10 @@ const button = (name, label, onclick, cls = '') =>
 const time = ms => { const s = Math.max(0, Math.floor((ms || 0) / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 const idOf = x => x.id || (x.uri || '').split(':').pop();
 let toastTimer;
-function toast(msg) {
-  const t = $('#toast'); t.textContent = msg; t.className = 'on';
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.className = '', 4500);
+function toast(msg, undo) {
+  const t = $('#toast'); t.replaceChildren(msg); t.className = 'on';
+  if (undo) t.append(h('button', { onclick: () => { t.className = ''; undo(); } }, 'Undo'));
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.className = '', undo ? 8000 : 4500);
 }
 const attempt = fn => async (...a) => { try { await fn(...a); } catch (e) { toast(e.message); } };
 
@@ -77,7 +80,7 @@ async function tokenRequest(params) {
   const j = await r.json().catch(() => ({}));
   if (!r.ok) { const e = new Error(j.error_description || 'Spotify sign-in failed.'); e.code = j.error; throw e; }
   const old = store.get('token') || {};
-  store.set('token', { access: j.access_token, refresh: j.refresh_token || old.refresh, until: Date.now() + j.expires_in * 1000 });
+  store.set('token', { access: j.access_token, refresh: j.refresh_token || old.refresh, until: Date.now() + j.expires_in * 1000, scope: j.scope || old.scope || '' });
 }
 async function finishLogin() {
   const q = new URLSearchParams(location.search), saved = store.get('pkce');
@@ -277,7 +280,7 @@ function rows(tracks, context, all = tracks) {
       h('button', { class: 'play', 'aria-label': 'Play ' + t.name, onclick: start }, art(t, 64), icon('play')),
       h('div', { class: 'cut' }, h('div', { class: 'title cut' }, t.name), h('div', { class: 'muted cut' }, artists(t))),
       h('div', { class: 'album muted cut' }, t.album?.id ? h('a', { href: '#/album/' + t.album.id }, t.album.name) : ''),
-      button('plus', 'Add to queue', () => act.queue(t), 'add'),
+      h('div', { class: 'acts' }, button('plus', 'Add to queue', () => act.queue(t), 'add'), canAdd(t) && button('list', 'Add to playlist', () => addToPlaylist(t), 'add')),
       h('div', { class: 'time' }, time(t.duration_ms)));
   });
 }
@@ -300,6 +303,150 @@ function pagedRows(page, context) {
 function header(x, sub, uri) {
   return h('div', { class: 'head' }, art(x, 300), h('div', {}, h('h1', {}, x.name), h('p', { class: 'muted' }, sub),
     uri && h('button', { class: 'pill', onclick: attempt(() => play({ context_uri: uri })) }, icon('play'), 'Play')));
+}
+
+/* ---------- editing playlists ---------- */
+let me = null, playlists = [];
+const whoAmI = async () => me ||= await api('/me');
+const canEdit = p => !!me && (p.owner?.id === me.id || p.collaborative === true);
+const canAdd = t => !!t?.uri && !t.uri.startsWith('spotify:local');
+const count = n => n === 1 ? '1 song' : `${n} songs`;
+
+/* A small window with a title, some content and buttons. Resolves to true, or false if cancelled. */
+function dialog(title, body, ok, danger) {
+  return new Promise(done => {
+    const d = h('dialog', { class: 'glass', 'aria-label': title, onclose: () => { d.remove(); done(d.returnValue === 'ok'); }, onclick: e => { if (e.target === d) d.close(); } },
+      h('form', { method: 'dialog' }, h('h2', {}, title), body, h('div', { class: 'buttons' },
+        h('button', { class: 'pill quiet', type: 'button', onclick: () => d.close() }, 'Cancel'), ok && h('button', { class: 'pill' + (danger ? ' danger' : ''), value: 'ok' }, ok))));
+    document.body.append(d); d.showModal(); d.querySelector('input')?.select();
+  });
+}
+async function askName(title, ok, value = '') {
+  const input = h('input', { class: 'field', value, maxlength: 100, required: true, pattern: '.*\\S.*', placeholder: 'Playlist name', 'aria-label': 'Playlist name', autocomplete: 'off' });
+  return await dialog(title, input, ok) ? input.value.trim() : null;
+}
+/* People who signed in before playlist editing existed have to approve it once. */
+async function mayEdit() {
+  if (/playlist-modify-private/.test(store.get('token')?.scope)) return true;
+  if (await dialog('Allow playlist editing', h('p', { class: 'note' }, 'Spotify needs your permission before this app can change your playlists. You’ll sign in once more, and the music will stop for a moment.'), 'Continue')) await login(store.get('client'));
+  return false;
+}
+function drawPlaylists() {
+  const box = $('.lists'); if (!box) return;
+  box.replaceChildren(h('button', { class: 'nav', title: 'New playlist', onclick: attempt(() => createPlaylist()) }, h('span', { class: 'ph new' }, icon('plus')), h('span', {}, 'New playlist')),
+    ...playlists.map(p => h('a', { class: 'nav', href: '#/playlist/' + p.id, title: p.name }, art(p, 60), h('span', { class: 'cut' }, p.name))));
+  markNav();
+}
+async function createPlaylist(track) {
+  if (!await mayEdit()) return;
+  const name = await askName('New playlist', 'Create'); if (!name) return;
+  const p = await api('/me/playlists', { method: 'POST', body: { name, public: false } });
+  playlists.unshift(p); drawPlaylists();
+  if (track) await putIn(p, track); else location.hash = '#/playlist/' + p.id;
+}
+async function putIn(p, track) {
+  await api(`/playlists/${p.id}/items`, { method: 'POST', body: { uris: [track.uri] } });
+  toast(`Added “${track.name}” to ${p.name}`);
+  if (location.hash === '#/playlist/' + p.id) route();
+}
+const addToPlaylist = attempt(async track => {
+  if (!canAdd(track)) throw new Error('Pick a song first.');
+  if (!await mayEdit()) return;
+  await whoAmI();
+  let chosen = null;
+  const pick = p => () => { chosen = p; $('dialog').close(); };
+  const mine = playlists.filter(canEdit);
+  const items = mine.map(p => h('button', { type: 'button', class: 'q', onclick: pick(p) }, art(p, 60), h('span', { class: 'cut' }, p.name)));
+  await dialog(`Add “${track.name}” to`, [
+    mine.length > 8 && h('input', { class: 'field', placeholder: 'Find a playlist', 'aria-label': 'Find a playlist', onkeydown: e => { if (e.key === 'Enter') e.preventDefault(); },
+      oninput: e => mine.forEach((p, i) => items[i].hidden = !p.name.toLowerCase().includes(e.target.value.trim().toLowerCase())) }),
+    h('div', { class: 'picks' }, h('button', { type: 'button', class: 'q', onclick: pick('new') }, h('span', { class: 'ph new' }, icon('plus')), h('span', {}, 'New playlist')), items)]);
+  if (chosen === 'new') await createPlaylist(track); else if (chosen) await putIn(chosen, track);
+});
+
+function editablePlaylist(p, page) {
+  // Every slot counts towards Spotify's positions, including songs that are no longer available.
+  const url = `/playlists/${p.id}/items`, box = h('div', { class: 'editable' }), slots = [];
+  let total = page.total, snapshot = p.snapshot_id, work = Promise.resolve(), dragged = null;
+  const info = h('span', {}), owner = p.owner?.id === me.id;
+  const describe = () => info.textContent = [p.owner?.display_name, count(total)].filter(Boolean).join(' · ');
+  // Changes are sent one at a time, in order. If one fails, reload to show what Spotify really has.
+  const send = (method, body) => work = work.then(async () => {
+    const r = await api(url, { method, body: method === 'POST' ? body : { ...body, snapshot_id: snapshot } });
+    snapshot = r?.snapshot_id || snapshot;
+  });
+  const change = fn => async (...a) => { try { if (await mayEdit()) await fn(...a); } catch (e) { toast('That change didn’t save. ' + e.message); if (box.isConnected) route(); } };
+
+  const move = change(async (slot, before) => {          // before: the slot to land in front of, or null for the end
+    const from = slots.indexOf(slot), to = before ? slots.indexOf(before) : slots.length;
+    if (from < 0 || to < 0 || to === from || to === from + 1) return;
+    slots.splice(from, 1); slots.splice(to > from ? to - 1 : to, 0, slot);
+    const focused = slot.row.contains(document.activeElement) && document.activeElement;
+    const next = slots.slice(slots.indexOf(slot) + 1).find(s => s.row);
+    box.insertBefore(slot.row, next?.row || null); if (focused) focused.focus();
+    await send('PUT', { range_start: from, insert_before: to, range_length: 1 });
+  });
+  const remove = change(async slot => {                  // Spotify removes every copy of a song at once
+    const gone = slots.map((s, i) => [s, i]).filter(([s]) => s.track?.uri === slot.track.uri);
+    for (const [s] of gone) { slots.splice(slots.indexOf(s), 1); s.row.remove(); }
+    total -= gone.length; describe();
+    await send('DELETE', { items: [{ uri: slot.track.uri }] });
+    toast(gone.length > 1 ? `Removed all ${gone.length} copies of “${slot.track.name}”` : `Removed “${slot.track.name}”`, change(async () => {
+      for (const [, position] of gone) await send('POST', { uris: [slot.track.uri], position });
+      if (box.isConnected) route();
+    }));
+  });
+  const addSlots = items => {
+    for (const i of items) {
+      const track = unwrap([i])[0], slot = { track }; slots.push(slot);
+      if (!track) continue;
+      const row = slot.row = rows([track], p.uri)[0];
+      row.draggable = true;
+      if (canAdd(track)) row.querySelector('.acts').append(button('close', 'Remove from this playlist', () => remove(slot), 'add'));
+      row.addEventListener('dragstart', e => { dragged = slot; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', track.name); row.classList.add('dragging'); });
+      row.addEventListener('dragend', () => { dragged = null; row.classList.remove('dragging'); mark(null); });
+      row.addEventListener('keydown', e => {
+        if (!e.altKey || e.ctrlKey || !['ArrowUp', 'ArrowDown'].includes(e.key)) return;
+        e.preventDefault(); e.stopPropagation();
+        const shown = slots.filter(s => s.row), at = shown.indexOf(slot);
+        if (e.key === 'ArrowUp' ? at > 0 : at < shown.length - 1) move(slot, e.key === 'ArrowUp' ? shown[at - 1] : shown[at + 2] || null);
+      });
+      box.append(row);
+    }
+  };
+  const spot = e => {                                    // which row the pointer is over, and which half of it
+    const row = e.target.closest?.('.row'), slot = slots.find(s => s.row && s.row === row); if (!slot) return null;
+    const r = row.getBoundingClientRect(); return { slot, after: e.clientY > r.top + r.height / 2 };
+  };
+  const mark = s => { box.querySelectorAll('.above, .below').forEach(r => r.classList.remove('above', 'below')); s?.slot.row.classList.add(s.after ? 'below' : 'above'); };
+  box.addEventListener('dragover', e => { if (!dragged) return; e.preventDefault(); e.dataTransfer.dropEffect = 'move'; const s = spot(e); if (s) mark(s); });
+  box.addEventListener('drop', e => {
+    if (!dragged) return; e.preventDefault(); const s = spot(e), slot = dragged; mark(null); if (!s) return;
+    move(slot, s.after ? slots[slots.indexOf(s.slot) + 1] || null : s.slot);
+  });
+
+  addSlots(page.items); describe();
+  const more = h('button', { class: 'pill quiet more', onclick: attempt(async () => {
+    await work.catch(() => {});
+    const add = await api(`${url}?limit=50&offset=${slots.length}`); addSlots(add.items); more.hidden = !add.next || !add.items.length;
+  }) }, 'Show more');
+  more.hidden = !page.next;
+
+  const top = header(p, info, p.uri), tools = h('span', { class: 'tools' },
+    owner && button('edit', 'Rename playlist', change(async () => {
+      const name = await askName('Rename playlist', 'Save', p.name); if (!name || name === p.name) return;
+      await api('/playlists/' + p.id, { method: 'PUT', body: { name } });
+      p.name = name; top.querySelector('h1').textContent = name;
+      const listed = playlists.find(x => x.id === p.id); if (listed) { listed.name = name; drawPlaylists(); }
+    })),
+    owner && button('bin', 'Delete playlist', change(async () => {
+      if (!await dialog(`Delete “${p.name}”?`, h('p', { class: 'note' }, 'This removes it from your Spotify on every device. The songs themselves stay on Spotify.'), 'Delete', true)) return;
+      await api('/me/library?uris=' + encodeURIComponent('spotify:playlist:' + p.id), { method: 'DELETE' });
+      playlists = playlists.filter(x => x.id !== p.id); drawPlaylists(); toast(`Deleted “${p.name}”`);
+      if (box.isConnected) location.hash = '#/home';
+    })));
+  top.querySelector('.pill').after(tools);
+  return [top, total ? null : h('p', { class: 'note' }, 'This playlist is empty. Find a song and use its “Add to playlist” button.'), box, more];
 }
 
 /* ---------- pages ---------- */
@@ -342,6 +489,8 @@ const pages = {
     let page = p.items?.items ? p.items : p.tracks?.items ? p.tracks : null;
     if (!page) page = await api(`/playlists/${id}/items?limit=50`).catch(() => null);
     const n = page?.total;
+    await whoAmI().catch(() => {});
+    if (page && canEdit(p)) return editablePlaylist(p, page);
     return [header(p, [p.owner?.display_name, n != null && `${n} songs`].filter(Boolean).join(' · '), p.uri),
       page ? pagedRows(page, p.uri) : h('p', { class: 'note' }, 'Spotify only lets personal apps list the songs in playlists you own or collaborate on. You can still press Play.')];
   },
@@ -357,13 +506,17 @@ const pages = {
   options: () => optionsPage(),
 };
 let visit = 0;
+function markNav() {
+  const here = location.hash || '#/home';
+  document.querySelectorAll('.nav[href]').forEach(n => {
+    const at = n.getAttribute('href');
+    here === at || here.startsWith(at + '/') ? n.setAttribute('aria-current', 'page') : n.removeAttribute('aria-current');
+  });
+}
 async function route() {
   const main = $('.main'); if (!main) return;
   const mine = ++visit, [, name = 'home', arg] = location.hash.split('/'), page = Object.hasOwn(pages, name) ? name : 'home';
-  document.querySelectorAll('.nav').forEach(n => {
-    const mineToo = n.getAttribute('href') === `#/${page}` || n.getAttribute('href') === `#/${page}/${arg}`;
-    mineToo ? n.setAttribute('aria-current', 'page') : n.removeAttribute('aria-current');
-  });
+  markNav();
   main.replaceChildren(h('p', { class: 'muted' }, 'Loading…'));
   let out;
   try { out = await pages[page](arg && decodeURIComponent(arg)); }
@@ -593,7 +746,7 @@ function buildBar() {
   return h('footer', { class: 'bar glass' }, b.track,
     h('div', { class: 'mid' }, h('div', { class: 'ctl' }, b.shuffle, button('prev', 'Previous', act.prev), b.play, button('next', 'Next', act.next), b.repeat),
       h('div', { class: 'seek' }, b.pos, b.seek, b.dur)),
-    h('div', { class: 'right' }, b.like, b.queue, button('device', 'Choose a device', devices), button('expand', 'Full screen view', toggleFull), desktop && b.mini, icon('volume'), b.vol));
+    h('div', { class: 'right' }, button('list', 'Add to playlist', () => addToPlaylist(now.track)), b.like, b.queue, button('device', 'Choose a device', devices), button('expand', 'Full screen view', toggleFull), desktop && b.mini, icon('volume'), b.vol));
 }
 let shown;
 function drawBar() {
@@ -643,7 +796,7 @@ function toggleFull() {
 /* ---------- start ---------- */
 const nav = (href, name, label) => h('a', { class: 'nav', href, title: label }, icon(name), h('span', {}, label));
 async function showApp() {
-  shown = null;
+  shown = null; me = null; playlists = [];
   const lists = h('nav', { class: 'lists', 'aria-label': 'Playlists' });
   $('#root').replaceChildren(h('div', { class: 'app' },
     h('aside', { class: 'side glass' }, h('nav', {}, nav('#/home', 'home', 'Home'), nav('#/search', 'search', 'Search'), nav('#/liked', 'heart', 'Liked Songs'), nav('#/options', 'options', 'Options')),
@@ -655,7 +808,7 @@ async function showApp() {
   try {
     let page = await api('/me/playlists?limit=50');
     for (;;) {
-      lists.append(...page.items.filter(Boolean).map(p => h('a', { class: 'nav', href: '#/playlist/' + p.id, title: p.name }, art(p, 60), h('span', { class: 'cut' }, p.name))));
+      playlists.push(...page.items.filter(Boolean)); drawPlaylists();
       if (!page.next) break;
       page = await api(page.next);
     }
@@ -681,6 +834,7 @@ function showSetup(msg) {
 addEventListener('hashchange', () => { $('.full')?.remove(); route(); });
 addEventListener('click', e => { if (!e.target.closest('.right')) $('.menu')?.remove(); });
 addEventListener('keydown', e => {
+  if ($('dialog')) return;
   if (!bar || e.ctrlKey || e.altKey || e.metaKey) return;
   if (e.key === 'Escape') { if (mini) setMini(false); else if ($('.menu')) $('.menu').remove(); else if ($('.full')) toggleFull(); else if ($('.queue')) toggleQueue(); return; }
   if (e.target.closest('input, select, button, a')) return;

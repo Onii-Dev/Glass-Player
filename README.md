@@ -16,6 +16,8 @@ Left/Right (previous/next), Up/Down (volume), L (like) and M (mini player).
 
 Closing the window keeps the music playing in the tray, next to the clock. Right-click the icon to exit.
 
+In playlists you can edit, drag songs to reorder them, or press Alt+Up/Down on a selected song.
+
 ## Working on it
 
 - `web/` is the player itself.
